@@ -1,9 +1,6 @@
-
-requests
-urllib3
-certifi
-charset-normalizer
-idna
-pillow
-pycryptodome
-pyinstaller
+# Tool Lc79 Bet — Python Edition
+# KHÔNG có dependency bên thứ ba.
+# Toàn bộ module dùng đều là thư viện chuẩn của Python.
+#
+# Nếu bạn vẫn muốn pip install cho chắc, file này không cần gì cả:
+# (không có package nào bên dưới)
