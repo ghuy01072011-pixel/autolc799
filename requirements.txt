@@ -1,3 +1,10 @@
-flask==3.0.3
-requests==2.32.3
-websocket-client==1.8.0
+tk
+tkinter
+requests
+urllib3
+certifi
+charset-normalizer
+idna
+pillow
+pycryptodome
+pyinstaller
