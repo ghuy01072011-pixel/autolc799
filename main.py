@@ -1,20 +1,27 @@
 import base64
 import hashlib
+import http.server
 import json
 import os
+import re
+import socketserver
 import threading
 import time
-import tkinter as tk
-from tkinter import ttk, messagebox, scrolledtext
-from urllib.parse import urlencode
+import urllib.parse
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
-from urllib.error import URLError, HTTPError
+
+try:
+    import webview
+    HAS_WEBVIEW = True
+except ImportError:
+    HAS_WEBVIEW = False
 
 
 API_LOGIN_BASE = "https://apifo88daigia.tele68.com/api"
 API_WSS_CONFIG_BASE = "https://athirdparty.tele68.com/v1/saba/game-config"
 
-WSS_HEADERS = {
+WSS_REQUEST_HEADERS = {
     "Host": "athirdparty.tele68.com",
     "Content-Type": "application/json",
     "User-Agent": "Brothers/0 CFNetwork/3896.100.1.2.1 Darwin/27.0.0",
@@ -25,8 +32,8 @@ WSS_HEADERS = {
 }
 
 
-def md5_hex(text: str) -> str:
-    return hashlib.md5(text.encode("utf-8")).hexdigest()
+def md5_hex(value: str) -> str:
+    return hashlib.md5(value.encode("utf-8")).hexdigest()
 
 
 def decode_session_key(session_key: str) -> dict:
@@ -34,855 +41,1315 @@ def decode_session_key(session_key: str) -> dict:
         return {}
     try:
         padded = session_key + "=" * ((4 - len(session_key) % 4) % 4)
-        raw = base64.b64decode(padded).decode("utf-8", errors="replace")
-        parsed = json.loads(raw)
+        decoded = base64.b64decode(padded).decode("utf-8", errors="replace")
+        parsed = json.loads(decoded)
         return parsed if isinstance(parsed, dict) else {}
     except Exception:
         return {}
 
 
-def format_number(value) -> str:
+def normalize_bearer_token(raw_val: str) -> str:
+    if not raw_val or not isinstance(raw_val, str):
+        return ""
+    cleaned = raw_val.strip().strip('"').strip("'")
+    if not cleaned:
+        return ""
+    if cleaned.lower().startswith("bearer "):
+        return f"Bearer {cleaned[7:].strip()}"
+    jwt_match = re.search(
+        r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
+        cleaned,
+    )
+    if jwt_match:
+        return f"Bearer {jwt_match.group(0)}"
+    return f"Bearer {cleaned}"
+
+
+def perform_login(username: str, password_or_md5: str) -> dict:
+    un = (username or "").strip()
+    pw_raw = (password_or_md5 or "").strip()
+    if not un:
+        return {"success": False, "message": "Vui lòng nhập tên đăng nhập."}
+    if not pw_raw:
+        return {"success": False, "message": "Vui lòng nhập mật khẩu."}
+
+    is_already_md5 = len(pw_raw) == 32 and all(c in "0123456789abcdef" for c in pw_raw.lower())
+    pw_md5 = pw_raw.lower() if is_already_md5 else md5_hex(pw_raw)
+
+    query = urllib.parse.urlencode({
+        "c": "3",
+        "un": un,
+        "pw": pw_md5,
+        "cp": "R",
+        "cl": "R",
+        "pf": "ios",
+        "at": "",
+    })
+    url = f"{API_LOGIN_BASE}?{query}"
+    req = Request(
+        url,
+        headers={
+            "User-Agent": "Brothers/0 CFNetwork/3896.100.1.2.1 Darwin/27.0.0",
+            "Accept": "application/json, text/plain, */*",
+        },
+    )
+
     try:
-        num = float(value)
-        if num.is_integer():
-            return f"{int(num):,}".replace(",", ".")
-        return f"{num:,.2f}".replace(",", ".")
-    except Exception:
-        return str(value) if value is not None else "0"
-
-
-class Lc79App:
-    def __init__(self, root: tk.Tk):
-        self.root = root
-        self.root.title("Tool Lc79 Bet — System Control")
-        self.root.geometry("920x660")
-        self.root.minsize(780, 560)
-        self.root.configure(bg="#ffffff")
-
-        # Chặn thao tác phóng to cửa sổ / tổ hợp phím zoom
-        self.root.resizable(False, False)
-        self.root.bind("<Control-plus>", lambda e: "break")
-        self.root.bind("<Control-minus>", lambda e: "break")
-        self.root.bind("<Control-0>", lambda e: "break")
-        self.root.bind("<Control-KP_Add>", lambda e: "break")
-        self.root.bind("<Control-KP_Subtract>", lambda e: "break")
-        self.root.bind("<Control-MouseWheel>", lambda e: "break")
-
-        # Trạng thái tài khoản & cấu hình
-        self.account_data = {
-            "username": "",
-            "nickname": "",
-            "balance": 0,
-            "vip_point": 0,
-            "vip_point_save": 0,
-            "cur_level": 0,
-            "level_ratio": [0, 10, 50, 100, 500, 1000, 5000, 15000, 50000],
-            "access_token": "",
-            "session_key": "",
-            "ip_address": "",
-            "create_time": "",
-            "wss_bearer": "",
-        }
-
-        self.auto_running = False
-        self._auto_thread = None
-        self.history_items = []
-        self.stats = {
-            "total_runs": 0,
-            "wins": 0,
-            "losses": 0,
-            "net_profit": 0.0,
-        }
-
-        self._setup_styles()
-        self._build_layout()
-        self._show_login_modal()
-
-    def _setup_styles(self):
-        style = ttk.Style(self.root)
-        try:
-            style.theme_use("clam")
-        except tk.TclError:
-            pass
-
-        style.configure("White.TFrame", background="#ffffff")
-        style.configure("Card.TFrame", background="#ffffff", relief="solid", borderwidth=1)
-        style.configure("Header.TFrame", background="#ffffff")
-
-        style.configure("Title.TLabel", background="#ffffff", foreground="#0f172a", font=("Segoe UI", 15, "bold"))
-        style.configure("SubTitle.TLabel", background="#ffffff", foreground="#64748b", font=("Segoe UI", 9))
-        style.configure("CardTitle.TLabel", background="#ffffff", foreground="#0f172a", font=("Segoe UI", 10, "bold"))
-        style.configure("MetricLabel.TLabel", background="#ffffff", foreground="#64748b", font=("Segoe UI", 9))
-        style.configure("MetricValue.TLabel", background="#ffffff", foreground="#0f172a", font=("Segoe UI", 13, "bold"))
-        style.configure("Emerald.TLabel", background="#ffffff", foreground="#059669", font=("Segoe UI", 13, "bold"))
-        style.configure("Amber.TLabel", background="#ffffff", foreground="#d97706", font=("Segoe UI", 13, "bold"))
-        style.configure("Indigo.TLabel", background="#ffffff", foreground="#4f46e5", font=("Segoe UI", 10, "bold"))
-
-        style.configure(
-            "Primary.TButton",
-            background="#4f46e5",
-            foreground="#ffffff",
-            font=("Segoe UI", 10, "bold"),
-            padding=(12, 7),
-            borderwidth=0,
-        )
-        style.map("Primary.TButton", background=[("active", "#4338ca")])
-
-        style.configure(
-            "Soft.TButton",
-            background="#f8fafc",
-            foreground="#0f172a",
-            font=("Segoe UI", 9, "bold"),
-            padding=(10, 6),
-            borderwidth=1,
-        )
-        style.map("Soft.TButton", background=[("active", "#eef2ff")])
-
-        style.configure(
-            "NavActive.TButton",
-            background="#eef2ff",
-            foreground="#4f46e5",
-            font=("Segoe UI", 10, "bold"),
-            padding=(10, 10),
-            borderwidth=1,
-        )
-        style.configure(
-            "NavIdle.TButton",
-            background="#ffffff",
-            foreground="#475569",
-            font=("Segoe UI", 10),
-            padding=(10, 10),
-            borderwidth=1,
-        )
-        style.map("NavIdle.TButton", background=[("active", "#f8fafc")])
-
-        style.configure(
-            "Vip.Horizontal.TProgressbar",
-            troughcolor="#f1f5f9",
-            background="#f59e0b",
-            bordercolor="#e2e8f0",
-            lightcolor="#fbbf24",
-            darkcolor="#d97706",
-            thickness=10,
-        )
-
-    def _build_layout(self):
-        # Header cố định trên cùng
-        header = tk.Frame(self.root, bg="#ffffff", highlightbackground="#e2e8f0", highlightthickness=1, padx=18, pady=10)
-        header.pack(side=tk.TOP, fill=tk.X)
-
-        left_hdr = tk.Frame(header, bg="#ffffff")
-        left_hdr.pack(side=tk.LEFT)
-        ttk.Label(left_hdr, text="Tool Lc79 Bet", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(left_hdr, text="Hệ thống quản lý tài khoản, WSS Bearer & tự động hóa", style="SubTitle.TLabel").pack(anchor="w")
-
-        right_hdr = tk.Frame(header, bg="#ffffff")
-        right_hdr.pack(side=tk.RIGHT)
-        self.lbl_header_user = tk.Label(
-            right_hdr,
-            text="Chưa đăng nhập",
-            bg="#f8fafc",
-            fg="#475569",
-            font=("Segoe UI", 9, "bold"),
-            padx=10,
-            pady=5,
-            highlightbackground="#e2e8f0",
-            highlightthickness=1,
-        )
-        self.lbl_header_user.pack(side=tk.LEFT, padx=(0, 8))
-
-        self.btn_relogin = ttk.Button(right_hdr, text="Đổi tài khoản", style="Soft.TButton", command=self._show_login_modal)
-        self.btn_relogin.pack(side=tk.LEFT)
-
-        # Bottom Navigation cố định dưới cùng (3 nút: Account Game, Setup Auto, Lịch Sử Thống Kê)
-        nav_bar = tk.Frame(self.root, bg="#ffffff", highlightbackground="#e2e8f0", highlightthickness=1, padx=14, pady=8)
-        nav_bar.pack(side=tk.BOTTOM, fill=tk.X)
-        nav_bar.columnconfigure(0, weight=1)
-        nav_bar.columnconfigure(1, weight=1)
-        nav_bar.columnconfigure(2, weight=1)
-
-        self.btn_nav_account = ttk.Button(
-            nav_bar, text="Account Game", style="NavActive.TButton", command=lambda: self.switch_tab("account")
-        )
-        self.btn_nav_account.grid(row=0, column=0, sticky="ew", padx=(0, 6))
-
-        self.btn_nav_setup = ttk.Button(
-            nav_bar, text="Setup Auto", style="NavIdle.TButton", command=lambda: self.switch_tab("setup")
-        )
-        self.btn_nav_setup.grid(row=0, column=1, sticky="ew", padx=6)
-
-        self.btn_nav_history = ttk.Button(
-            nav_bar, text="Lịch Sử Thống Kê", style="NavIdle.TButton", command=lambda: self.switch_tab("history")
-        )
-        self.btn_nav_history.grid(row=0, column=2, sticky="ew", padx=(6, 0))
-
-        # Khu vực nội dung chính ở giữa
-        self.content_container = tk.Frame(self.root, bg="#ffffff", padx=18, pady=14)
-        self.content_container.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
-
-        self.tabs = {}
-        self.tabs["account"] = self._build_account_tab(self.content_container)
-        self.tabs["setup"] = self._build_setup_tab(self.content_container)
-        self.tabs["history"] = self._build_history_tab(self.content_container)
-
-        self.switch_tab("account")
-
-    def _create_card(self, parent, title: str, padx=14, pady=12):
-        card = tk.Frame(parent, bg="#ffffff", highlightbackground="#e2e8f0", highlightthickness=1, padx=padx, pady=pady)
-        ttk.Label(card, text=title, style="CardTitle.TLabel").pack(anchor="w", pady=(0, 8))
-        return card
-
-    # ==================== TAB 1: ACCOUNT GAME ====================
-    def _build_account_tab(self, parent):
-        frame = tk.Frame(parent, bg="#ffffff")
-
-        # Hàng 1: 3 chỉ số quan trọng (Số dư, VIP Point, Cấp độ VIP)
-        metrics_row = tk.Frame(frame, bg="#ffffff")
-        metrics_row.pack(fill=tk.X, pady=(0, 12))
-        metrics_row.columnconfigure(0, weight=1)
-        metrics_row.columnconfigure(1, weight=1)
-        metrics_row.columnconfigure(2, weight=1)
-
-        c_bal = self._create_card(metrics_row, "SỐ DƯ TÀI KHOẢN")
-        c_bal.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
-        self.lbl_balance = ttk.Label(c_bal, text="0", style="Emerald.TLabel")
-        self.lbl_balance.pack(anchor="w")
-        self.lbl_nick_sub = ttk.Label(c_bal, text="Nickname: -", style="SubTitle.TLabel")
-        self.lbl_nick_sub.pack(anchor="w", pady=(2, 0))
-
-        c_vip = self._create_card(metrics_row, "ĐIỂM VIP POINT")
-        c_vip.grid(row=0, column=1, sticky="nsew", padx=6)
-        self.lbl_vip_point = ttk.Label(c_vip, text="0", style="Amber.TLabel")
-        self.lbl_vip_point.pack(anchor="w")
-        self.lbl_vip_save = ttk.Label(c_vip, text="VIP Point Save: 0", style="SubTitle.TLabel")
-        self.lbl_vip_save.pack(anchor="w", pady=(2, 0))
-
-        c_lvl = self._create_card(metrics_row, "CẤP ĐỘ VIP & TIẾN TRÌNH")
-        c_lvl.grid(row=0, column=2, sticky="nsew", padx=(6, 0))
-        self.lbl_vip_level = ttk.Label(c_lvl, text="VIP Level 0", style="MetricValue.TLabel")
-        self.lbl_vip_level.pack(anchor="w")
-        self.vip_progress = ttk.Progressbar(c_lvl, style="Vip.Horizontal.TProgressbar", maximum=100, value=0)
-        self.vip_progress.pack(fill=tk.X, pady=(6, 4))
-        self.lbl_vip_range = ttk.Label(c_lvl, text="0 / 10 (0%)", style="SubTitle.TLabel")
-        self.lbl_vip_range.pack(anchor="w")
-
-        # Hàng 2: Thông tin cốt lõi tài khoản
-        info_card = self._create_card(frame, "THÔNG TIN CỐT LÕI TÀI KHOẢN")
-        info_card.pack(fill=tk.X, pady=(0, 12))
-
-        grid_info = tk.Frame(info_card, bg="#ffffff")
-        grid_info.pack(fill=tk.X)
-        grid_info.columnconfigure(1, weight=1)
-        grid_info.columnconfigure(3, weight=1)
-
-        self.info_fields = {}
-        pairs = [
-            ("Username:", "username", 0, 0),
-            ("Nickname:", "nickname", 0, 2),
-            ("IP Address:", "ip_address", 1, 0),
-            ("Ngày tạo:", "create_time", 1, 2),
-        ]
-        for label_txt, key, r, c in pairs:
-            ttk.Label(grid_info, text=label_txt, style="MetricLabel.TLabel").grid(row=r, column=c, sticky="w", padx=(0, 6), pady=3)
-            val_lbl = tk.Label(grid_info, text="-", bg="#ffffff", fg="#0f172a", font=("Segoe UI", 9, "bold"))
-            val_lbl.grid(row=r, column=c + 1, sticky="w", padx=(0, 16), pady=3)
-            self.info_fields[key] = val_lbl
-
-        token_row = tk.Frame(info_card, bg="#ffffff")
-        token_row.pack(fill=tk.X, pady=(6, 0))
-        ttk.Label(token_row, text="Access Token:", style="MetricLabel.TLabel").pack(side=tk.LEFT, padx=(0, 6))
-        self.lbl_access_token = tk.Label(
-            token_row,
-            text="-",
-            bg="#f8fafc",
-            fg="#334155",
-            font=("Consolas", 9),
-            anchor="w",
-            padx=8,
-            pady=4,
-            highlightbackground="#e2e8f0",
-            highlightthickness=1,
-        )
-        self.lbl_access_token.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
-        ttk.Button(token_row, text="Copy AT", style="Soft.TButton", command=self.copy_access_token).pack(side=tk.LEFT)
-
-        # Hàng 3: Lấy Authorization Bearer cho WSS
-        wss_card = self._create_card(frame, "WSS AUTHENTICATION BEARER (SABA GAME-CONFIG)")
-        wss_card.pack(fill=tk.X)
-
-        wss_top = tk.Frame(wss_card, bg="#ffffff")
-        wss_top.pack(fill=tk.X, pady=(0, 6))
-        ttk.Label(
-            wss_top,
-            text="Endpoint: https://athirdparty.tele68.com/v1/saba/game-config?cp=R&cl=R&pf=ios&at={accessToken}",
-            style="SubTitle.TLabel",
-        ).pack(side=tk.LEFT)
-
-        wss_action_row = tk.Frame(wss_card, bg="#ffffff")
-        wss_action_row.pack(fill=tk.X)
-
-        self.entry_wss_bearer = tk.Entry(
-            wss_action_row,
-            font=("Consolas", 9),
-            bg="#f8fafc",
-            fg="#0f172a",
-            relief="solid",
-            bd=1,
-        )
-        self.entry_wss_bearer.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=5, padx=(0, 8))
-
-        self.btn_get_wss = ttk.Button(wss_action_row, text="Lấy Bearer WSS", style="Primary.TButton", command=self.fetch_wss_bearer_async)
-        self.btn_get_wss.pack(side=tk.LEFT, padx=(0, 6))
-
-        ttk.Button(wss_action_row, text="Copy Bearer", style="Soft.TButton", command=self.copy_wss_bearer).pack(side=tk.LEFT)
-
-        self.lbl_wss_status = ttk.Label(wss_card, text="Sẵn sàng trích xuất header Authorization: Bearer ...", style="SubTitle.TLabel")
-        self.lbl_wss_status.pack(anchor="w", pady=(6, 0))
-
-        return frame
-
-    # ==================== TAB 2: SETUP AUTO ====================
-    def _build_setup_tab(self, parent):
-        frame = tk.Frame(parent, bg="#ffffff")
-
-        cfg_card = self._create_card(frame, "CẤU HÌNH TỰ ĐỘNG HÓA (AUTO ENGINE)")
-        cfg_card.pack(fill=tk.X, pady=(0, 12))
-
-        form = tk.Frame(cfg_card, bg="#ffffff")
-        form.pack(fill=tk.X)
-        form.columnconfigure(1, weight=1)
-        form.columnconfigure(3, weight=1)
-
-        ttk.Label(form, text="Chế độ chạy:", style="MetricLabel.TLabel").grid(row=0, column=0, sticky="w", pady=5)
-        self.combo_mode = ttk.Combobox(
-            form,
-            values=["WSS Token Keepalive", "Balance & VIP Monitor", "Simulated Bet Cycle"],
-            state="readonly",
-        )
-        self.combo_mode.current(0)
-        self.combo_mode.grid(row=0, column=1, sticky="ew", padx=(0, 14), pady=5)
-
-        ttk.Label(form, text="Chu kỳ (giây):", style="MetricLabel.TLabel").grid(row=0, column=2, sticky="w", pady=5)
-        self.spin_interval = tk.Spinbox(form, from_=2, to=3600, width=10, font=("Segoe UI", 9))
-        self.spin_interval.delete(0, tk.END)
-        self.spin_interval.insert(0, "10")
-        self.spin_interval.grid(row=0, column=3, sticky="w", pady=5)
-
-        ttk.Label(form, text="Mức cược / đơn vị:", style="MetricLabel.TLabel").grid(row=1, column=0, sticky="w", pady=5)
-        self.entry_bet_amount = tk.Entry(form, font=("Segoe UI", 9), bg="#ffffff", fg="#0f172a", relief="solid", bd=1)
-        self.entry_bet_amount.insert(0, "10")
-        self.entry_bet_amount.grid(row=1, column=1, sticky="ew", padx=(0, 14), pady=5, ipady=3)
-
-        ttk.Label(form, text="Mục tiêu lãi / dừng:", style="MetricLabel.TLabel").grid(row=1, column=2, sticky="w", pady=5)
-        self.entry_target_profit = tk.Entry(form, font=("Segoe UI", 9), bg="#ffffff", fg="#0f172a", relief="solid", bd=1)
-        self.entry_target_profit.insert(0, "200")
-        self.entry_target_profit.grid(row=1, column=3, sticky="ew", pady=5, ipady=3)
-
-        btn_row = tk.Frame(cfg_card, bg="#ffffff")
-        btn_row.pack(fill=tk.X, pady=(10, 0))
-
-        self.btn_start_auto = ttk.Button(btn_row, text="Bắt đầu Auto", style="Primary.TButton", command=self.start_auto)
-        self.btn_start_auto.pack(side=tk.LEFT, padx=(0, 8))
-
-        self.btn_stop_auto = ttk.Button(btn_row, text="Dừng Auto", style="Soft.TButton", command=self.stop_auto)
-        self.btn_stop_auto.pack(side=tk.LEFT, padx=(0, 8))
-
-        self.lbl_auto_state = tk.Label(
-            btn_row,
-            text="Trạng thái: Đang dừng",
-            bg="#f8fafc",
-            fg="#475569",
-            font=("Segoe UI", 9, "bold"),
-            padx=10,
-            pady=5,
-            highlightbackground="#e2e8f0",
-            highlightthickness=1,
-        )
-        self.lbl_auto_state.pack(side=tk.LEFT)
-
-        log_card = self._create_card(frame, "NHẬT KÝ HOẠT ĐỘNG TRỰC TIẾP")
-        log_card.pack(fill=tk.BOTH, expand=True)
-
-        self.txt_auto_log = scrolledtext.ScrolledText(
-            log_card,
-            height=10,
-            font=("Consolas", 9),
-            bg="#f8fafc",
-            fg="#0f172a",
-            relief="solid",
-            bd=1,
-            state=tk.DISABLED,
-        )
-        self.txt_auto_log.pack(fill=tk.BOTH, expand=True)
-
-        return frame
-
-    # ==================== TAB 3: LỊCH SỬ THỐNG KÊ ====================
-    def _build_history_tab(self, parent):
-        frame = tk.Frame(parent, bg="#ffffff")
-
-        stat_row = tk.Frame(frame, bg="#ffffff")
-        stat_row.pack(fill=tk.X, pady=(0, 12))
-        for i in range(4):
-            stat_row.columnconfigure(i, weight=1)
-
-        self.stat_labels = {}
-        stat_defs = [
-            ("TỔNG LƯỢT CHẠY", "total_runs", "MetricValue.TLabel", 0),
-            ("THẮNG / THÀNH CÔNG", "wins", "Emerald.TLabel", 1),
-            ("THUA / LỖI", "losses", "Amber.TLabel", 2),
-            ("LỢI NHUẬN RÒNG", "net_profit", "Indigo.TLabel", 3),
-        ]
-        for title, key, style_name, col in stat_defs:
-            c = self._create_card(stat_row, title, padx=10, pady=10)
-            c.grid(row=0, column=col, sticky="ew", padx=(0 if col == 0 else 6, 0 if col == 3 else 6))
-            lbl = ttk.Label(c, text="0", style=style_name)
-            lbl.pack(anchor="w")
-            self.stat_labels[key] = lbl
-
-        hist_card = self._create_card(frame, "LỊCH SỬ GIAO DỊCH & SỰ KIỆN")
-        hist_card.pack(fill=tk.BOTH, expand=True)
-
-        top_bar = tk.Frame(hist_card, bg="#ffffff")
-        top_bar.pack(fill=tk.X, pady=(0, 8))
-        ttk.Button(top_bar, text="Xóa lịch sử", style="Soft.TButton", command=self.clear_history).pack(side=tk.RIGHT)
-
-        columns = ("time", "type", "detail", "delta")
-        self.tree_history = ttk.Treeview(hist_card, columns=columns, show="headings", height=11)
-        self.tree_history.heading("time", text="Thời gian")
-        self.tree_history.heading("type", text="Loại sự kiện")
-        self.tree_history.heading("detail", text="Chi tiết")
-        self.tree_history.heading("delta", text="Biến động")
-
-        self.tree_history.column("time", width=140, anchor="w")
-        self.tree_history.column("type", width=150, anchor="w")
-        self.tree_history.column("detail", width=390, anchor="w")
-        self.tree_history.column("delta", width=120, anchor="e")
-
-        self.tree_history.pack(fill=tk.BOTH, expand=True)
-
-        return frame
-
-    # ==================== TAB SWITCHING ====================
-    def switch_tab(self, tab_name: str):
-        for name, frame in self.tabs.items():
-            frame.pack_forget()
-        if tab_name in self.tabs:
-            self.tabs[tab_name].pack(fill=tk.BOTH, expand=True)
-
-        self.btn_nav_account.configure(style="NavActive.TButton" if tab_name == "account" else "NavIdle.TButton")
-        self.btn_nav_setup.configure(style="NavActive.TButton" if tab_name == "setup" else "NavIdle.TButton")
-        self.btn_nav_history.configure(style="NavActive.TButton" if tab_name == "history" else "NavIdle.TButton")
-
-    # ==================== SWEETALERT2-STYLE LOGIN MODAL (NO CLOSE/HIDE BUTTON) ====================
-    def _show_login_modal(self):
-        if hasattr(self, "login_modal") and self.login_modal.winfo_exists():
-            self.login_modal.lift()
-            return
-
-        modal = tk.Toplevel(self.root)
-        self.login_modal = modal
-        modal.title("Đăng nhập hệ thống Tool Lc79 Bet")
-        modal.geometry("420x350")
-        modal.resizable(False, False)
-        modal.configure(bg="#ffffff")
-        modal.transient(self.root)
-        modal.grab_set()
-
-        # Không có nút ẩn/tắt modal (chặn nút X của cửa sổ)
-        modal.protocol("WM_DELETE_WINDOW", lambda: None)
-        modal.bind("<Control-plus>", lambda e: "break")
-        modal.bind("<Control-minus>", lambda e: "break")
-        modal.bind("<Control-0>", lambda e: "break")
-
-        # Căn giữa modal theo cửa sổ chính
-        self.root.update_idletasks()
-        rx = self.root.winfo_x() + (self.root.winfo_width() - 420) // 2
-        ry = self.root.winfo_y() + (self.root.winfo_height() - 350) // 2
-        modal.geometry(f"420x350+{max(0, rx)}+{max(0, ry)}")
-
-        wrapper = tk.Frame(modal, bg="#ffffff", padx=24, pady=20)
-        wrapper.pack(fill=tk.BOTH, expand=True)
-
-        # Icon cảnh báo/khóa kiểu SweetAlert2
-        icon_badge = tk.Label(
-            wrapper,
-            text="!",
-            bg="#eef2ff",
-            fg="#4f46e5",
-            font=("Segoe UI", 18, "bold"),
-            width=3,
-            height=1,
-            highlightbackground="#c7d2fe",
-            highlightthickness=1,
-        )
-        icon_badge.pack(pady=(0, 8))
-
-        tk.Label(
-            wrapper,
-            text="Xác thực tài khoản Lc79",
-            bg="#ffffff",
-            fg="#0f172a",
-            font=("Segoe UI", 13, "bold"),
-        ).pack()
-
-        tk.Label(
-            wrapper,
-            text="Vui lòng nhập tài khoản và mật khẩu để truy cập hệ thống",
-            bg="#ffffff",
-            fg="#64748b",
-            font=("Segoe UI", 9),
-        ).pack(pady=(2, 14))
-
-        # Không điền sẵn tài khoản hay mật khẩu
-        tk.Label(wrapper, text="Tên đăng nhập (Username)", bg="#ffffff", fg="#334155", font=("Segoe UI", 9, "bold")).pack(anchor="w")
-        entry_user = tk.Entry(wrapper, font=("Segoe UI", 10), bg="#f8fafc", fg="#0f172a", relief="solid", bd=1)
-        entry_user.pack(fill=tk.X, ipady=5, pady=(3, 10))
-        entry_user.focus_set()
-
-        tk.Label(wrapper, text="Mật khẩu (tự động mã hóa MD5)", bg="#ffffff", fg="#334155", font=("Segoe UI", 9, "bold")).pack(anchor="w")
-        entry_pass = tk.Entry(wrapper, show="*", font=("Segoe UI", 10), bg="#f8fafc", fg="#0f172a", relief="solid", bd=1)
-        entry_pass.pack(fill=tk.X, ipady=5, pady=(3, 6))
-
-        lbl_error = tk.Label(wrapper, text="", bg="#ffffff", fg="#dc2626", font=("Segoe UI", 8, "bold"))
-        lbl_error.pack(anchor="w", pady=(0, 8))
-
-        btn_login = ttk.Button(wrapper, text="Đăng nhập ngay", style="Primary.TButton")
-        btn_login.pack(fill=tk.X)
-
-        def submit_login(event=None):
-            un = entry_user.get().strip()
-            pw_raw = entry_pass.get()
-            if not un:
-                lbl_error.config(text="Vui lòng nhập tên đăng nhập!")
-                return
-            if not pw_raw:
-                lbl_error.config(text="Vui lòng nhập mật khẩu!")
-                return
-
-            # Nếu người dùng đã nhập sẵn mã MD5 32 ký tự hex thì giữ nguyên, ngược lại mã hóa MD5
-            pw_md5 = pw_raw.strip().lower() if (len(pw_raw.strip()) == 32 and all(c in "0123456789abcdef" for c in pw_raw.strip().lower())) else md5_hex(pw_raw)
-            btn_login.configure(state="disabled", text="Đang xác thực...")
-            lbl_error.config(text="", fg="#4f46e5")
-            modal.update_idletasks()
-
-            def worker():
-                result = self._request_login_api(un, pw_md5)
-                self.root.after(0, lambda: on_login_done(result, un))
-
-            def on_login_done(res, username_input):
-                if not modal.winfo_exists():
-                    return
-                btn_login.configure(state="normal", text="Đăng nhập ngay")
-                if res.get("ok"):
-                    self._apply_login_payload(res["data"], username_input)
-                    modal.grab_release()
-                    modal.destroy()
-                else:
-                    lbl_error.config(text=res.get("message", "Đăng nhập thất bại!"), fg="#dc2626")
-
-            threading.Thread(target=worker, daemon=True).start()
-
-        btn_login.configure(command=submit_login)
-        entry_pass.bind("<Return>", submit_login)
-
-    def _request_login_api(self, username: str, pw_md5: str) -> dict:
-        query = urlencode({
-            "c": "3",
-            "un": username,
-            "pw": pw_md5,
-            "cp": "R",
-            "cl": "R",
-            "pf": "ios",
-            "at": "",
-        })
-        url = f"{API_LOGIN_BASE}?{query}"
-        req = Request(url, headers={"User-Agent": "Brothers/0 CFNetwork/3896.100.1.2.1 Darwin/27.0.0"})
-        try:
-            with urlopen(req, timeout=12) as resp:
-                raw_text = resp.read().decode("utf-8", errors="replace")
-                payload = json.loads(raw_text)
-                if payload.get("success") is True:
-                    return {"ok": True, "data": payload}
-                return {"ok": False, "message": f"API từ chối (errorCode={payload.get('errorCode', 'unknown')})"}
-        except HTTPError as e:
-            return {"ok": False, "message": f"Lỗi HTTP {e.code} khi gọi API đăng nhập"}
-        except URLError as e:
-            return {"ok": False, "message": f"Lỗi kết nối mạng: {e.reason}"}
-        except Exception as e:
-            return {"ok": False, "message": f"Lỗi xử lý phản hồi: {e}"}
-
-    def _apply_login_payload(self, payload: dict, username_input: str):
-        session_key = payload.get("sessionKey", "")
-        decoded = decode_session_key(session_key)
-        access_token = payload.get("accessToken", "")
-        cur_level = int(payload.get("curLevel", 0) or 0)
-        level_ratio = payload.get("levelRatio")
-        if not isinstance(level_ratio, list) or len(level_ratio) < 2:
-            level_ratio = [0, 10, 50, 100, 500, 1000, 5000, 15000, 50000]
-
-        vip_point = decoded.get("vippoint", 0)
-        vip_point_save = decoded.get("vippointSave", 0)
-        balance = decoded.get("xuTotal", decoded.get("money", 0))
-        nickname = decoded.get("nickname", username_input)
-        ip_addr = decoded.get("ipAddress", "-")
-        create_time = decoded.get("createTime", "-")
-
-        self.account_data.update({
-            "username": username_input,
+        with urlopen(req, timeout=12) as resp:
+            raw_text = resp.read().decode("utf-8", errors="replace")
+            payload = json.loads(raw_text)
+    except HTTPError as exc:
+        return {"success": False, "message": f"Lỗi HTTP {exc.code} từ máy chủ đăng nhập."}
+    except URLError as exc:
+        return {"success": False, "message": f"Lỗi kết nối mạng: {exc.reason}"}
+    except Exception as exc:
+        return {"success": False, "message": f"Lỗi phản hồi đăng nhập: {exc}"}
+
+    if payload.get("success") is not True:
+        err_code = payload.get("errorCode", "unknown")
+        return {"success": False, "message": f"Đăng nhập không thành công (errorCode={err_code})."}
+
+    session_key = payload.get("sessionKey", "")
+    decoded = decode_session_key(session_key)
+    access_token = payload.get("accessToken", "")
+    cur_level = int(payload.get("curLevel", 0) or 0)
+    level_ratio = payload.get("levelRatio")
+    if not isinstance(level_ratio, list) or len(level_ratio) < 2:
+        level_ratio = [0, 10, 50, 100, 500, 1000, 5000, 15000, 50000]
+
+    balance = decoded.get("xuTotal", decoded.get("money", 0))
+    vip_point = decoded.get("vippoint", 0)
+    vip_point_save = decoded.get("vippointSave", 0)
+    nickname = decoded.get("nickname", un)
+    ip_address = decoded.get("ipAddress", "-")
+    create_time = decoded.get("createTime", "-")
+
+    return {
+        "success": True,
+        "account": {
+            "username": un,
             "nickname": nickname,
             "balance": balance,
-            "vip_point": vip_point,
-            "vip_point_save": vip_point_save,
-            "cur_level": cur_level,
-            "level_ratio": level_ratio,
-            "access_token": access_token,
-            "session_key": session_key,
-            "ip_address": ip_addr,
-            "create_time": create_time,
-            "wss_bearer": "",
-        })
+            "vipPoint": vip_point,
+            "vipPointSave": vip_point_save,
+            "curLevel": cur_level,
+            "levelRatio": level_ratio,
+            "accessToken": access_token,
+            "sessionKey": session_key,
+            "ipAddress": ip_address,
+            "createTime": create_time,
+        },
+    }
 
-        self._refresh_account_ui()
-        self._append_log(f"Đăng nhập thành công tài khoản '{nickname}' ({username_input}), VIP Level {cur_level}.")
-        self._record_history("Đăng nhập", f"Tài khoản {nickname} (VIP {cur_level})", f"+{format_number(balance)}", win=True)
 
-    def _refresh_account_ui(self):
-        d = self.account_data
-        nick_display = d["nickname"] or "Chưa đăng nhập"
-        self.lbl_header_user.config(text=f"{nick_display}  •  VIP {d['cur_level']}")
+def fetch_wss_bearer(access_token: str) -> dict:
+    token = (access_token or "").strip()
+    if not token:
+        return {"success": False, "bearer": "", "message": "Thiếu accessToken."}
 
-        self.lbl_balance.config(text=format_number(d["balance"]))
-        self.lbl_nick_sub.config(text=f"Nickname: {nick_display}")
+    url = f"{API_WSS_CONFIG_BASE}?cp=R&cl=R&pf=ios&at={urllib.parse.quote(token)}"
+    req = Request(url, headers=WSS_REQUEST_HEADERS)
 
-        self.lbl_vip_point.config(text=format_number(d["vip_point"]))
-        self.lbl_vip_save.config(text=f"VIP Point Save: {format_number(d['vip_point_save'])}")
+    try:
+        with urlopen(req, timeout=12) as resp:
+            for header_k, header_v in resp.headers.items():
+                if header_k.lower() == "authorization" and header_v.strip():
+                    normalized = normalize_bearer_token(header_v)
+                    if normalized:
+                        return {"success": True, "bearer": normalized, "message": "Trích xuất Bearer từ response header."}
 
-        lvl = int(d["cur_level"])
-        ratios = d["level_ratio"]
-        min_pt = float(ratios[lvl]) if lvl < len(ratios) else float(ratios[-1])
-        max_pt = float(ratios[lvl + 1]) if (lvl + 1) < len(ratios) else max(min_pt + 1000.0, float(d["vip_point"]) + 100.0)
-        cur_pt = float(d["vip_point"] or 0)
+            raw_body = resp.read().decode("utf-8", errors="replace")
+            try:
+                parsed_body = json.loads(raw_body)
+            except json.JSONDecodeError:
+                parsed_body = None
 
-        span = max(max_pt - min_pt, 1.0)
-        pct = max(0.0, min(100.0, ((cur_pt - min_pt) / span) * 100.0))
-
-        self.lbl_vip_level.config(text=f"VIP Level {lvl}")
-        self.vip_progress["value"] = pct
-        self.lbl_vip_range.config(text=f"{format_number(cur_pt)} / {format_number(max_pt)} ({pct:.1f}%)")
-
-        self.info_fields["username"].config(text=d["username"] or "-")
-        self.info_fields["nickname"].config(text=d["nickname"] or "-")
-        self.info_fields["ip_address"].config(text=d["ip_address"] or "-")
-        self.info_fields["create_time"].config(text=d["create_time"] or "-")
-        self.lbl_access_token.config(text=d["access_token"] or "-")
-
-        self.entry_wss_bearer.delete(0, tk.END)
-        if d["wss_bearer"]:
-            self.entry_wss_bearer.insert(0, d["wss_bearer"])
-
-    # ==================== WSS BEARER EXTRACTION ====================
-    def fetch_wss_bearer_async(self):
-        at = self.account_data.get("access_token", "").strip()
-        if not at:
-            messagebox.showwarning("Thiếu Access Token", "Vui lòng đăng nhập tài khoản để có accessToken trước.")
-            return
-
-        self.btn_get_wss.configure(state="disabled", text="Đang lấy...")
-        self.lbl_wss_status.config(text="Đang gửi request tới athirdparty.tele68.com...")
-
-        def worker():
-            bearer = self._request_wss_bearer(at)
-            self.root.after(0, lambda: done(bearer))
-
-        def done(bearer_val):
-            self.btn_get_wss.configure(state="normal", text="Lấy Bearer WSS")
-            if bearer_val:
-                self.account_data["wss_bearer"] = bearer_val
-                self.entry_wss_bearer.delete(0, tk.END)
-                self.entry_wss_bearer.insert(0, bearer_val)
-                self.lbl_wss_status.config(text="Đã trích xuất thành công header Authorization: Bearer ...")
-                self._append_log("Đã lấy Authorization Bearer cho WSS Saba game-config.")
-                self._record_history("WSS Bearer", "Trích xuất Authorization Bearer thành công", "OK", win=True)
-            else:
-                self.lbl_wss_status.config(text="Không nhận được Bearer token từ phản hồi API.")
-                self._append_log("Lấy WSS Bearer không thành công.")
-                self._record_history("WSS Bearer", "Không lấy được token", "FAIL", win=False)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _request_wss_bearer(self, access_token: str) -> str:
-        url = f"{API_WSS_CONFIG_BASE}?cp=R&cl=R&pf=ios&at={access_token}"
-        req = Request(url, headers=WSS_HEADERS)
-        try:
-            with urlopen(req, timeout=12) as resp:
-                # Kiểm tra header phản hồi nếu có Authorization
-                for k, v in resp.headers.items():
-                    if k.lower() == "authorization" and v.strip():
-                        val = v.strip()
-                        return val if val.lower().startswith("bearer ") else f"Bearer {val}"
-
-                raw = resp.read().decode("utf-8", errors="replace")
-                try:
-                    data = json.loads(raw)
-                except json.JSONDecodeError:
-                    data = {}
-
-                import re
-
-                def normalize_bearer(val: str) -> str:
-                    s = val.strip().strip('"').strip("'")
-                    if not s:
-                        return ""
-                    if s.lower().startswith("bearer "):
-                        return f"Bearer {s[7:].strip()}"
-                    # Khớp chuỗi JWT 3 phần (eyJ...) nếu nằm trong chuỗi hoặc giá trị
-                    jwt_match = re.search(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", s)
-                    if jwt_match:
-                        return f"Bearer {jwt_match.group(0)}"
-                    return f"Bearer {s}"
-
-                def find_token(obj):
-                    if isinstance(obj, dict):
-                        for key in ("authorization", "Authorization", "bearer", "token", "accessToken", "wssToken", "jwt"):
-                            val = obj.get(key)
-                            if isinstance(val, str) and val.strip():
-                                norm = normalize_bearer(val)
-                                if norm:
-                                    return norm
-                        for v in obj.values():
-                            found = find_token(v)
-                            if found:
-                                return found
-                    elif isinstance(obj, list):
-                        for item in obj:
-                            found = find_token(item)
-                            if found:
-                                return found
-                    elif isinstance(obj, str):
-                        if "bearer " in obj.lower() or "eyj" in obj.lower():
-                            return normalize_bearer(obj)
-                    return ""
-
-                found = find_token(data)
-                if found:
-                    return found
-                if "bearer " in raw.lower() or "eyj" in raw.lower():
-                    return normalize_bearer(raw)
+            def search_token(node):
+                if isinstance(node, dict):
+                    priority_keys = ("authorization", "Authorization", "bearer", "token", "accessToken", "wssToken", "jwt")
+                    for key in priority_keys:
+                        val = node.get(key)
+                        if isinstance(val, str) and val.strip():
+                            norm = normalize_bearer_token(val)
+                            if norm:
+                                return norm
+                    for val in node.values():
+                        found = search_token(val)
+                        if found:
+                            return found
+                elif isinstance(node, list):
+                    for item in node:
+                        found = search_token(item)
+                        if found:
+                            return found
+                elif isinstance(node, str):
+                    if "bearer " in node.lower() or "eyj" in node.lower():
+                        return normalize_bearer_token(node)
                 return ""
-        except Exception:
-            return ""
 
-    def copy_access_token(self):
-        at = self.account_data.get("access_token", "").strip()
-        if at:
-            self.root.clipboard_clear()
-            self.root.clipboard_append(at)
-            self.lbl_wss_status.config(text="Đã sao chép Access Token vào clipboard.")
+            if parsed_body is not None:
+                found = search_token(parsed_body)
+                if found:
+                    return {"success": True, "bearer": found, "message": "Trích xuất Bearer thành công."}
 
-    def copy_wss_bearer(self):
-        bearer = self.entry_wss_bearer.get().strip()
-        if bearer:
-            self.root.clipboard_clear()
-            self.root.clipboard_append(bearer)
-            self.lbl_wss_status.config(text="Đã sao chép Authorization Bearer vào clipboard.")
+            if "bearer " in raw_body.lower() or "eyj" in raw_body.lower():
+                norm = normalize_bearer_token(raw_body)
+                if norm:
+                    return {"success": True, "bearer": norm, "message": "Trích xuất Bearer thành công."}
 
-    # ==================== AUTO ENGINE & HISTORY ====================
-    def _append_log(self, text: str):
-        ts = time.strftime("%H:%M:%S")
-        self.txt_auto_log.configure(state=tk.NORMAL)
-        self.txt_auto_log.insert(tk.END, f"[{ts}] {text}\n")
-        self.txt_auto_log.see(tk.END)
-        self.txt_auto_log.configure(state=tk.DISABLED)
+            return {"success": False, "bearer": "", "message": "Phản hồi không chứa Authorization Bearer."}
+    except Exception as exc:
+        return {"success": False, "bearer": "", "message": f"Lỗi gọi WSS config: {exc}"}
 
-    def start_auto(self):
-        if self.auto_running:
+
+HTML_CONTENT = r"""<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>Tool Lc79 Bet</title>
+  <style>
+    :root {
+      --bg-page: #ffffff;
+      --bg-card: #ffffff;
+      --bg-soft: #f8fafc;
+      --bg-accent-soft: #eef2ff;
+      --text-main: #0f172a;
+      --text-muted: #64748b;
+      --border-hairline: #e2e8f0;
+      --indigo: #4f46e5;
+      --indigo-hover: #4338ca;
+      --emerald: #059669;
+      --amber: #d97706;
+      --danger: #dc2626;
+      --radius-card: 14px;
+      --radius-control: 10px;
+      --shadow-card: 0 2px 10px rgba(15, 23, 42, 0.03);
+      --shadow-modal: 0 20px 50px rgba(15, 23, 42, 0.14);
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+      touch-action: manipulation;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background-color: var(--bg-page);
+      color: var(--text-main);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      overflow: hidden;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    .app-shell {
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+      width: 100%;
+      background: var(--bg-page);
+    }
+
+    /* Header */
+    .app-header {
+      height: 60px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 18px;
+      background: var(--bg-page);
+      border-bottom: 1px solid var(--border-hairline);
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--indigo);
+      box-shadow: 0 0 0 4px var(--bg-accent-soft);
+    }
+
+    .brand-title {
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: var(--text-main);
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .user-pill {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-main);
+      background: var(--bg-soft);
+      border: 1px solid var(--border-hairline);
+      padding: 6px 11px;
+      border-radius: 999px;
+      max-width: 170px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .btn-ghost {
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-page);
+      color: var(--text-main);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 6px 11px;
+      border-radius: var(--radius-control);
+      cursor: pointer;
+    }
+
+    .btn-ghost:hover {
+      background: var(--bg-soft);
+    }
+
+    /* Main Content Area */
+    .app-main {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px 18px 22px;
+      background: var(--bg-page);
+    }
+
+    .tab-panel {
+      display: none;
+      max-width: 860px;
+      margin: 0 auto;
+    }
+
+    .tab-panel.active {
+      display: block;
+    }
+
+    /* Cards & Grids */
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .grid-4 {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    @media (max-width: 680px) {
+      .grid-3, .grid-2, .grid-4 {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-card);
+      padding: 14px 16px;
+      box-shadow: var(--shadow-card);
+      margin-bottom: 12px;
+    }
+
+    .card-label {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      margin-bottom: 6px;
+    }
+
+    .metric-val {
+      font-size: 20px;
+      font-weight: 700;
+      color: var(--text-main);
+      line-height: 1.25;
+    }
+
+    .metric-emerald { color: var(--emerald); }
+    .metric-amber { color: var(--amber); }
+    .metric-indigo { color: var(--indigo); }
+
+    .metric-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 4px;
+    }
+
+    /* VIP Progress */
+    .progress-track {
+      width: 100%;
+      height: 8px;
+      background: #f1f5f9;
+      border-radius: 999px;
+      overflow: hidden;
+      margin-top: 8px;
+      border: 1px solid #e2e8f0;
+    }
+
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #f59e0b, #d97706);
+      border-radius: 999px;
+      transition: width 0.25s ease;
+    }
+
+    /* Info Rows */
+    .info-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px 18px;
+    }
+
+    @media (max-width: 600px) {
+      .info-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .info-item-k {
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-bottom: 2px;
+    }
+
+    .info-item-v {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-main);
+      word-break: break-all;
+    }
+
+    .token-box-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border-hairline);
+    }
+
+    .mono-input {
+      flex: 1;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      color: var(--text-main);
+      background: var(--bg-soft);
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-control);
+      padding: 9px 11px;
+      outline: none;
+    }
+
+    .mono-input:focus {
+      border-color: var(--indigo);
+      background: var(--bg-page);
+    }
+
+    .btn-primary {
+      border: none;
+      background: var(--indigo);
+      color: #ffffff;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 9px 14px;
+      border-radius: var(--radius-control);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .btn-primary:hover {
+      background: var(--indigo-hover);
+    }
+
+    .btn-primary:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    .btn-secondary {
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-soft);
+      color: var(--text-main);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 9px 12px;
+      border-radius: var(--radius-control);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .btn-secondary:hover {
+      background: var(--bg-accent-soft);
+      color: var(--indigo);
+      border-color: #c7d2fe;
+    }
+
+    /* Setup Auto Controls */
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    @media (max-width: 600px) {
+      .form-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .field-group {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .field-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-main);
+    }
+
+    .field-control {
+      font-size: 13px;
+      color: var(--text-main);
+      background: var(--bg-page);
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-control);
+      padding: 9px 11px;
+      outline: none;
+    }
+
+    .field-control:focus {
+      border-color: var(--indigo);
+    }
+
+    .action-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-top: 14px;
+    }
+
+    .status-badge {
+      font-size: 12px;
+      font-weight: 600;
+      padding: 6px 11px;
+      border-radius: 999px;
+      background: var(--bg-soft);
+      color: var(--text-muted);
+      border: 1px solid var(--border-hairline);
+    }
+
+    .status-badge.running {
+      background: #ecfdf5;
+      color: var(--emerald);
+      border-color: #a7f3d0;
+    }
+
+    .log-box {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      background: var(--bg-soft);
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-control);
+      padding: 11px 12px;
+      height: 180px;
+      overflow-y: auto;
+      color: var(--text-main);
+      white-space: pre-wrap;
+    }
+
+    /* History Table */
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-control);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+
+    th, td {
+      padding: 9px 11px;
+      text-align: left;
+      border-bottom: 1px solid var(--border-hairline);
+    }
+
+    th {
+      background: var(--bg-soft);
+      color: var(--text-muted);
+      font-weight: 700;
+    }
+
+    tr:last-child td {
+      border-bottom: none;
+    }
+
+    /* Bottom Navigation (3 Buttons) */
+    .bottom-nav {
+      height: 62px;
+      flex-shrink: 0;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      padding: 8px 14px;
+      background: var(--bg-page);
+      border-top: 1px solid var(--border-hairline);
+    }
+
+    .nav-btn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border: 1px solid transparent;
+      background: var(--bg-page);
+      color: var(--text-muted);
+      font-size: 13px;
+      font-weight: 600;
+      border-radius: var(--radius-control);
+      cursor: pointer;
+    }
+
+    .nav-btn.active {
+      background: var(--bg-accent-soft);
+      color: var(--indigo);
+      border-color: #c7d2fe;
+      font-weight: 700;
+    }
+
+    /* SweetAlert2-Style Mandatory Login Modal (No Close/Hide Button) */
+    .swal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.45);
+      backdrop-filter: blur(2px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 18px;
+      z-index: 9999;
+    }
+
+    .swal-backdrop.hidden {
+      display: none;
+    }
+
+    .swal-card {
+      width: 100%;
+      max-width: 390px;
+      background: var(--bg-page);
+      border: 1px solid var(--border-hairline);
+      border-radius: 18px;
+      padding: 24px 22px 22px;
+      box-shadow: var(--shadow-modal);
+      text-align: center;
+    }
+
+    .swal-icon {
+      width: 54px;
+      height: 54px;
+      margin: 0 auto 12px;
+      border-radius: 50%;
+      border: 2px solid #c7d2fe;
+      background: var(--bg-accent-soft);
+      color: var(--indigo);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 26px;
+      font-weight: 800;
+    }
+
+    .swal-title {
+      font-size: 18px;
+      font-weight: 700;
+      color: var(--text-main);
+      margin-bottom: 4px;
+    }
+
+    .swal-desc {
+      font-size: 13px;
+      color: var(--text-muted);
+      margin-bottom: 16px;
+    }
+
+    .swal-form {
+      text-align: left;
+    }
+
+    .swal-field {
+      margin-bottom: 12px;
+    }
+
+    .swal-label {
+      display: block;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-main);
+      margin-bottom: 5px;
+    }
+
+    .swal-input {
+      width: 100%;
+      font-size: 13px;
+      color: var(--text-main);
+      background: var(--bg-soft);
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-control);
+      padding: 10px 12px;
+      outline: none;
+    }
+
+    .swal-input:focus {
+      background: var(--bg-page);
+      border-color: var(--indigo);
+    }
+
+    .swal-error {
+      min-height: 18px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--danger);
+      margin-bottom: 10px;
+    }
+
+    .swal-submit {
+      width: 100%;
+      padding: 11px 14px;
+      font-size: 14px;
+    }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      top: 70px;
+      right: 18px;
+      background: var(--text-main);
+      color: #ffffff;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 8px 13px;
+      border-radius: var(--radius-control);
+      opacity: 0;
+      pointer-events: none;
+      transform: translateY(-6px);
+      transition: all 0.2s ease;
+      z-index: 10000;
+    }
+
+    .toast.show {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Header -->
+    <header class="app-header">
+      <div class="brand-group">
+        <span class="brand-dot"></span>
+        <span class="brand-title">Tool Lc79 Bet</span>
+      </div>
+      <div class="header-actions">
+        <span id="headerUserBadge" class="user-pill">Chưa đăng nhập</span>
+        <button id="btnSwitchAccount" type="button" class="btn-ghost">Đổi tài khoản</button>
+      </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="app-main">
+      <!-- Tab 1: Account Game -->
+      <section id="tab-account" class="tab-panel active">
+        <div class="grid-3">
+          <div class="card">
+            <div class="card-label">Số dư tài khoản</div>
+            <div id="valBalance" class="metric-val metric-emerald">0</div>
+            <div id="subNickname" class="metric-sub">Nickname: -</div>
+          </div>
+
+          <div class="card">
+            <div class="card-label">Điểm VIP Point</div>
+            <div id="valVipPoint" class="metric-val metric-amber">0</div>
+            <div id="subVipSave" class="metric-sub">VIP Point Save: 0</div>
+          </div>
+
+          <div class="card">
+            <div class="card-label">Cấp độ VIP & Tiến trình</div>
+            <div id="valVipLevel" class="metric-val">VIP Level 0</div>
+            <div class="progress-track">
+              <div id="vipProgressBar" class="progress-fill"></div>
+            </div>
+            <div id="subVipProgress" class="metric-sub">0 / 10 (0%)</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-label">Thông tin tài khoản</div>
+          <div class="info-grid">
+            <div>
+              <div class="info-item-k">Username</div>
+              <div id="infoUsername" class="info-item-v">-</div>
+            </div>
+            <div>
+              <div class="info-item-k">Nickname</div>
+              <div id="infoNickname" class="info-item-v">-</div>
+            </div>
+            <div>
+              <div class="info-item-k">IP Address</div>
+              <div id="infoIp" class="info-item-v">-</div>
+            </div>
+            <div>
+              <div class="info-item-k">Ngày tạo</div>
+              <div id="infoCreateTime" class="info-item-v">-</div>
+            </div>
+          </div>
+
+          <div class="token-box-row">
+            <input id="inputAccessToken" type="text" class="mono-input" readonly placeholder="Access Token sau khi đăng nhập..." />
+            <button id="btnCopyAt" type="button" class="btn-secondary">Copy AT</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-label">WSS Authentication Bearer</div>
+          <div class="metric-sub" style="margin-top: 0; margin-bottom: 10px;">
+            Request tới athirdparty.tele68.com/v1/saba/game-config với accessToken hiện tại để lấy Authorization Bearer.
+          </div>
+          <div class="token-box-row" style="margin-top: 0; padding-top: 0; border-top: none;">
+            <input id="inputWssBearer" type="text" class="mono-input" readonly placeholder="Bearer ..." />
+            <button id="btnFetchWss" type="button" class="btn-primary">Lấy Bearer</button>
+            <button id="btnCopyBearer" type="button" class="btn-secondary">Copy</button>
+          </div>
+          <div id="wssStatusText" class="metric-sub">Trạng thái: Chờ thao tác</div>
+        </div>
+      </section>
+
+      <!-- Tab 2: Setup Auto -->
+      <section id="tab-setup" class="tab-panel">
+        <div class="card">
+          <div class="card-label">Cấu hình Auto</div>
+          <div class="form-grid">
+            <div class="field-group">
+              <label class="field-label" for="autoMode">Chế độ hoạt động</label>
+              <select id="autoMode" class="field-control">
+                <option value="WSS Token Keepalive">WSS Token Keepalive</option>
+                <option value="Balance & VIP Sync">Balance & VIP Sync</option>
+                <option value="Cycle Runner">Cycle Runner</option>
+              </select>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="autoInterval">Chu kỳ (giây)</label>
+              <input id="autoInterval" type="number" min="2" max="3600" value="10" class="field-control" />
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="autoStake">Mức cược / đơn vị</label>
+              <input id="autoStake" type="number" min="1" value="10" class="field-control" />
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="autoTarget">Mục tiêu dừng</label>
+              <input id="autoTarget" type="number" min="1" value="200" class="field-control" />
+            </div>
+          </div>
+
+          <div class="action-bar">
+            <button id="btnStartAuto" type="button" class="btn-primary">Bắt đầu Auto</button>
+            <button id="btnStopAuto" type="button" class="btn-secondary">Dừng Auto</button>
+            <span id="autoStatusBadge" class="status-badge">Đang dừng</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-label">Nhật ký hệ thống</div>
+          <div id="autoLogBox" class="log-box"></div>
+        </div>
+      </section>
+
+      <!-- Tab 3: Lịch Sử Thống Kê -->
+      <section id="tab-history" class="tab-panel">
+        <div class="grid-4">
+          <div class="card" style="margin-bottom: 0;">
+            <div class="card-label">Tổng lượt</div>
+            <div id="statRuns" class="metric-val">0</div>
+          </div>
+          <div class="card" style="margin-bottom: 0;">
+            <div class="card-label">Thành công</div>
+            <div id="statSuccess" class="metric-val metric-emerald">0</div>
+          </div>
+          <div class="card" style="margin-bottom: 0;">
+            <div class="card-label">Lỗi / Bỏ qua</div>
+            <div id="statFail" class="metric-val metric-amber">0</div>
+          </div>
+          <div class="card" style="margin-bottom: 0;">
+            <div class="card-label">Biến động tích lũy</div>
+            <div id="statNet" class="metric-val metric-indigo">0</div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top: 12px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
+            <div class="card-label" style="margin-bottom: 0;">Lịch sử hoạt động</div>
+            <button id="btnClearHistory" type="button" class="btn-secondary">Xóa lịch sử</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Thời gian</th>
+                  <th>Loại</th>
+                  <th>Chi tiết</th>
+                  <th>Biến động</th>
+                </tr>
+              </thead>
+              <tbody id="historyTbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Fixed 3-Button Bottom Navigation -->
+    <nav class="bottom-nav" aria-label="Điều hướng chính">
+      <button type="button" class="nav-btn active" data-tab="account">Account Game</button>
+      <button type="button" class="nav-btn" data-tab="setup">Setup Auto</button>
+      <button type="button" class="nav-btn" data-tab="history">Lịch Sử Thống Kê</button>
+    </nav>
+  </div>
+
+  <!-- SweetAlert2-Style Login Modal (No Close / Dismiss Button) -->
+  <div id="loginModal" class="swal-backdrop" role="dialog" aria-modal="true" aria-labelledby="swalTitle">
+    <div class="swal-card">
+      <div class="swal-icon">!</div>
+      <div id="swalTitle" class="swal-title">Đăng nhập Lc79</div>
+      <div class="swal-desc">Nhập tài khoản và mật khẩu để vào hệ thống</div>
+
+      <form id="loginForm" class="swal-form" autocomplete="off">
+        <div class="swal-field">
+          <label class="swal-label" for="loginUsername">Tên đăng nhập</label>
+          <input id="loginUsername" type="text" class="swal-input" placeholder="Nhập username..." required />
+        </div>
+
+        <div class="swal-field">
+          <label class="swal-label" for="loginPassword">Mật khẩu (tự động mã hóa MD5)</label>
+          <input id="loginPassword" type="password" class="swal-input" placeholder="Nhập mật khẩu..." required />
+        </div>
+
+        <div id="loginError" class="swal-error"></div>
+        <button id="btnLoginSubmit" type="submit" class="btn-primary swal-submit">Đăng nhập</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    // Chặn phóng to bằng bàn phím / bánh xe chuột / cử chỉ pinch
+    window.addEventListener("wheel", (e) => {
+      if (e.ctrlKey || e.metaKey) e.preventDefault();
+    }, { passive: false });
+
+    window.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && ["+", "-", "=", "0"].includes(e.key)) {
+        e.preventDefault();
+      }
+    });
+
+    ["gesturestart", "gesturechange", "gestureend"].forEach((evt) => {
+      document.addEventListener(evt, (e) => e.preventDefault(), { passive: false });
+    });
+
+    const state = {
+      account: null,
+      wssBearer: "",
+      autoTimer: null,
+      stats: { runs: 0, ok: 0, fail: 0, net: 0 }
+    };
+
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(showToast._t);
+      showToast._t = setTimeout(() => el.classList.remove("show"), 2000);
+    }
+
+    function fmtNum(v) {
+      const n = Number(v);
+      if (!Number.isFinite(n)) return "0";
+      return n.toLocaleString("vi-VN");
+    }
+
+    function appendLog(msg) {
+      const box = document.getElementById("autoLogBox");
+      const now = new Date().toTimeString().slice(0, 8);
+      box.textContent += `[${now}] ${msg}
+`;
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function addHistory(type, detail, delta = "0", isOk = true) {
+      const now = new Date().toLocaleString("vi-VN");
+      const tbody = document.getElementById("historyTbody");
+      const tr = document.createElement("tr");
+      tr.innerHTML = `
+        <td>${now}</td>
+        <td>${type}</td>
+        <td>${detail}</td>
+        <td>${delta}</td>
+      `;
+      tbody.prepend(tr);
+
+      state.stats.runs += 1;
+      if (isOk) state.stats.ok += 1;
+      else state.stats.fail += 1;
+
+      const numericDelta = Number(String(delta).replace(/[^0-9.-]/g, ""));
+      if (Number.isFinite(numericDelta)) {
+        state.stats.net += numericDelta;
+      }
+
+      document.getElementById("statRuns").textContent = fmtNum(state.stats.runs);
+      document.getElementById("statSuccess").textContent = fmtNum(state.stats.ok);
+      document.getElementById("statFail").textContent = fmtNum(state.stats.fail);
+      document.getElementById("statNet").textContent = fmtNum(state.stats.net);
+    }
+
+    function renderAccount(acc) {
+      state.account = acc;
+      const nick = acc.nickname || acc.username || "Account";
+      const lvl = Number(acc.curLevel || 0);
+      const ratios = Array.isArray(acc.levelRatio) && acc.levelRatio.length > 1
+        ? acc.levelRatio
+        : [0, 10, 50, 100, 500, 1000, 5000, 15000, 50000];
+
+      document.getElementById("headerUserBadge").textContent = `${nick} • VIP ${lvl}`;
+      document.getElementById("valBalance").textContent = fmtNum(acc.balance);
+      document.getElementById("subNickname").textContent = `Nickname: ${nick}`;
+      document.getElementById("valVipPoint").textContent = fmtNum(acc.vipPoint);
+      document.getElementById("subVipSave").textContent = `VIP Point Save: ${fmtNum(acc.vipPointSave)}`;
+      document.getElementById("valVipLevel").textContent = `VIP Level ${lvl}`;
+
+      const minPt = Number(ratios[lvl] ?? 0);
+      const maxPt = Number(ratios[lvl + 1] ?? Math.max(minPt + 1000, Number(acc.vipPoint || 0) + 100));
+      const curPt = Number(acc.vipPoint || 0);
+      const pct = Math.max(0, Math.min(100, ((curPt - minPt) / Math.max(maxPt - minPt, 1)) * 100));
+
+      document.getElementById("vipProgressBar").style.width = `${pct.toFixed(1)}%`;
+      document.getElementById("subVipProgress").textContent = `${fmtNum(curPt)} / ${fmtNum(maxPt)} (${pct.toFixed(1)}%)`;
+
+      document.getElementById("infoUsername").textContent = acc.username || "-";
+      document.getElementById("infoNickname").textContent = acc.nickname || "-";
+      document.getElementById("infoIp").textContent = acc.ipAddress || "-";
+      document.getElementById("infoCreateTime").textContent = acc.createTime || "-";
+      document.getElementById("inputAccessToken").value = acc.accessToken || "";
+    }
+
+    async function callBackend(action, data = {}) {
+      if (window.pywebview && window.pywebview.api && typeof window.pywebview.api[action] === "function") {
+        return await window.pywebview.api[action](data);
+      }
+      const res = await fetch("/api/bridge", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, data })
+      });
+      return await res.json();
+    }
+
+    // Tab Navigation
+    document.querySelectorAll(".nav-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = btn.dataset.tab;
+        document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b === btn));
+        document.querySelectorAll(".tab-panel").forEach((panel) => {
+          panel.classList.toggle("active", panel.id === `tab-${target}`);
+        });
+      });
+    });
+
+    // Login Form Submit
+    document.getElementById("loginForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const un = document.getElementById("loginUsername").value.trim();
+      const pw = document.getElementById("loginPassword").value;
+      const errEl = document.getElementById("loginError");
+      const btnEl = document.getElementById("btnLoginSubmit");
+
+      errEl.textContent = "";
+      btnEl.disabled = true;
+      btnEl.textContent = "Đang đăng nhập...";
+
+      try {
+        const result = await callBackend("login", { username: un, password: pw });
+        if (result && result.success) {
+          renderAccount(result.account);
+          document.getElementById("loginModal").classList.add("hidden");
+          document.getElementById("loginPassword").value = "";
+          appendLog(`Đăng nhập thành công tài khoản ${result.account.nickname || un}.`);
+          addHistory("Đăng nhập", `Tài khoản ${result.account.nickname || un}`, `+${fmtNum(result.account.balance)}`, true);
+          showToast("Đăng nhập thành công");
+        } else {
+          errEl.textContent = (result && result.message) || "Đăng nhập thất bại.";
+        }
+      } catch (err) {
+        errEl.textContent = `Lỗi kết nối: ${err.message || err}`;
+      } finally {
+        btnEl.disabled = false;
+        btnEl.textContent = "Đăng nhập";
+      }
+    });
+
+    // Re-open login modal
+    document.getElementById("btnSwitchAccount").addEventListener("click", () => {
+      document.getElementById("loginError").textContent = "";
+      document.getElementById("loginModal").classList.remove("hidden");
+      document.getElementById("loginUsername").focus();
+    });
+
+    // WSS Bearer Fetch
+    async function triggerFetchWss(silent = false) {
+      const at = (state.account && state.account.accessToken) || document.getElementById("inputAccessToken").value.trim();
+      if (!at) {
+        if (!silent) showToast("Chưa có accessToken");
+        return;
+      }
+
+      const btn = document.getElementById("btnFetchWss");
+      const statusEl = document.getElementById("wssStatusText");
+      btn.disabled = true;
+      statusEl.textContent = "Trạng thái: Đang lấy Authorization Bearer...";
+
+      try {
+        const res = await callBackend("get_wss_bearer", { accessToken: at });
+        if (res && res.success && res.bearer) {
+          state.wssBearer = res.bearer;
+          document.getElementById("inputWssBearer").value = res.bearer;
+          statusEl.textContent = `Trạng thái: ${res.message}`;
+          if (!silent) {
+            appendLog("Đã lấy WSS Authorization Bearer.");
+            addHistory("WSS Bearer", "Lấy Authorization Bearer thành công", "0", true);
+            showToast("Đã lấy Bearer");
+          }
+        } else {
+          statusEl.textContent = `Trạng thái: ${(res && res.message) || "Không lấy được Bearer"}`;
+          if (!silent) {
+            appendLog("Không lấy được WSS Bearer.");
+            addHistory("WSS Bearer", "Không lấy được Bearer", "0", false);
+          }
+        }
+      } catch (err) {
+        statusEl.textContent = `Trạng thái: Lỗi (${err.message || err})`;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    document.getElementById("btnFetchWss").addEventListener("click", () => triggerFetchWss(false));
+
+    document.getElementById("btnCopyAt").addEventListener("click", () => {
+      const v = document.getElementById("inputAccessToken").value.trim();
+      if (!v) return;
+      navigator.clipboard?.writeText(v).catch(() => {});
+      showToast("Đã sao chép Access Token");
+    });
+
+    document.getElementById("btnCopyBearer").addEventListener("click", () => {
+      const v = document.getElementById("inputWssBearer").value.trim();
+      if (!v) return;
+      navigator.clipboard?.writeText(v).catch(() => {});
+      showToast("Đã sao chép Bearer");
+    });
+
+    // Auto Engine
+    document.getElementById("btnStartAuto").addEventListener("click", () => {
+      if (state.autoTimer) return;
+      const mode = document.getElementById("autoMode").value;
+      const sec = Math.max(2, Number(document.getElementById("autoInterval").value) || 10);
+
+      document.getElementById("autoStatusBadge").textContent = `Đang chạy (${mode})`;
+      document.getElementById("autoStatusBadge").classList.add("running");
+      appendLog(`Bắt đầu Auto [${mode}] mỗi ${sec}s.`);
+
+      const tick = async () => {
+        if (mode === "WSS Token Keepalive") {
+          await triggerFetchWss(true);
+          appendLog("Chu kỳ WSS Token Keepalive hoàn tất.");
+          addHistory("Auto", "WSS Token Keepalive", "0", true);
+        } else {
+          appendLog(`Chu kỳ [${mode}] hoàn tất.`);
+          addHistory("Auto", mode, "0", true);
+        }
+      };
+
+      tick();
+      state.autoTimer = setInterval(tick, sec * 1000);
+    });
+
+    document.getElementById("btnStopAuto").addEventListener("click", () => {
+      if (!state.autoTimer) return;
+      clearInterval(state.autoTimer);
+      state.autoTimer = null;
+      document.getElementById("autoStatusBadge").textContent = "Đang dừng";
+      document.getElementById("autoStatusBadge").classList.remove("running");
+      appendLog("Đã dừng Auto.");
+    });
+
+    document.getElementById("btnClearHistory").addEventListener("click", () => {
+      document.getElementById("historyTbody").innerHTML = "";
+      state.stats = { runs: 0, ok: 0, fail: 0, net: 0 };
+      document.getElementById("statRuns").textContent = "0";
+      document.getElementById("statSuccess").textContent = "0";
+      document.getElementById("statFail").textContent = "0";
+      document.getElementById("statNet").textContent = "0";
+      showToast("Đã xóa lịch sử");
+    });
+  </script>
+</body>
+</html>
+"""
+
+
+class ApiBridge:
+    def login(self, payload: dict) -> dict:
+        payload = payload or {}
+        return perform_login(payload.get("username", ""), payload.get("password", ""))
+
+    def get_wss_bearer(self, payload: dict) -> dict:
+        payload = payload or {}
+        return fetch_wss_bearer(payload.get("accessToken", ""))
+
+
+def start_local_server(bridge: ApiBridge):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
             return
-        try:
-            interval = max(2, int(self.spin_interval.get()))
-        except ValueError:
-            interval = 10
-        mode = self.combo_mode.get()
 
-        self.auto_running = True
-        self.lbl_auto_state.config(text=f"Trạng thái: Đang chạy ({mode})", fg="#059669")
-        self._append_log(f"Khởi chạy chế độ '{mode}' mỗi {interval} giây.")
+        def _send_json(self, data: dict, status_code: int = 200):
+            encoded = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
 
-        def loop():
-            while self.auto_running:
-                if mode == "WSS Token Keepalive" and self.account_data.get("access_token"):
-                    b = self._request_wss_bearer(self.account_data["access_token"])
-                    if b:
-                        self.account_data["wss_bearer"] = b
-                        self.root.after(0, lambda val=b: (
-                            self.entry_wss_bearer.delete(0, tk.END),
-                            self.entry_wss_bearer.insert(0, val),
-                            self._append_log("Cập nhật WSS Bearer tự động thành công."),
-                            self._record_history("Auto WSS", "Làm mới Bearer token", "+0", win=True),
-                        ))
-                    else:
-                        self.root.after(0, lambda: (
-                            self._append_log("Chu kỳ Auto WSS: chưa nhận được token mới."),
-                            self._record_history("Auto WSS", "Không có token mới", "0", win=False),
-                        ))
-                else:
-                    self.root.after(0, lambda m=mode: (
-                        self._append_log(f"Chu kỳ [{m}] hoàn tất."),
-                        self._record_history("Auto Cycle", f"Hoàn tất chu kỳ {m}", "+0", win=True),
-                    ))
+        def do_GET(self):
+            parsed_path = urllib.parse.urlparse(self.path).path
+            if parsed_path in ("/", "/index.html"):
+                body = HTML_CONTENT.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
 
-                for _ in range(interval * 10):
-                    if not self.auto_running:
-                        break
-                    time.sleep(0.1)
+        def do_POST(self):
+            if urllib.parse.urlparse(self.path).path != "/api/bridge":
+                self.send_response(404)
+                self.end_headers()
+                return
 
-        self._auto_thread = threading.Thread(target=loop, daemon=True)
-        self._auto_thread.start()
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            raw = self.rfile.read(length).decode("utf-8", errors="replace")
+            try:
+                req_json = json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                self._send_json({"success": False, "message": "Invalid JSON"}, status_code=400)
+                return
 
-    def stop_auto(self):
-        if not self.auto_running:
-            return
-        self.auto_running = False
-        self.lbl_auto_state.config(text="Trạng thái: Đang dừng", fg="#475569")
-        self._append_log("Đã dừng hệ thống Auto.")
+            action = req_json.get("action", "")
+            data = req_json.get("data") or {}
 
-    def _record_history(self, event_type: str, detail: str, delta: str, win: bool = True):
-        ts = time.strftime("%Y-%m-%d %H:%M:%S")
-        self.history_items.append((ts, event_type, detail, delta))
-        self.tree_history.insert("", 0, values=(ts, event_type, detail, delta))
+            if action == "login":
+                self._send_json(bridge.login(data))
+            elif action == "get_wss_bearer":
+                self._send_json(bridge.get_wss_bearer(data))
+            else:
+                self._send_json({"success": False, "message": "Unknown action"}, status_code=400)
 
-        self.stats["total_runs"] += 1
-        if win:
-            self.stats["wins"] += 1
-        else:
-            self.stats["losses"] += 1
+    class ReusableTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
 
-        try:
-            cleaned = delta.replace(".", "").replace(",", "").replace("+", "").strip()
-            self.stats["net_profit"] += float(cleaned)
-        except Exception:
-            pass
-
-        self.stat_labels["total_runs"].config(text=str(self.stats["total_runs"]))
-        self.stat_labels["wins"].config(text=str(self.stats["wins"]))
-        self.stat_labels["losses"].config(text=str(self.stats["losses"]))
-        self.stat_labels["net_profit"].config(text=format_number(self.stats["net_profit"]))
-
-    def clear_history(self):
-        for row in self.tree_history.get_children():
-            self.tree_history.delete(row)
-        self.history_items.clear()
-        self.stats = {"total_runs": 0, "wins": 0, "losses": 0, "net_profit": 0.0}
-        self.stat_labels["total_runs"].config(text="0")
-        self.stat_labels["wins"].config(text="0")
-        self.stat_labels["losses"].config(text="0")
-        self.stat_labels["net_profit"].config(text="0")
+    server = ReusableTCPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, port
 
 
 def main():
-    root = tk.Tk()
-    app = Lc79App(root)
-    root.mainloop()
+    bridge = ApiBridge()
+    server, port = start_local_server(bridge)
+    url = f"http://127.0.0.1:{port}/"
+
+    if HAS_WEBVIEW:
+        window = webview.create_window(
+            title="Tool Lc79 Bet",
+            url=url,
+            js_api=bridge,
+            width=940,
+            height=680,
+            resizable=False,
+            min_size=(760, 540),
+        )
+        webview.start(debug=False)
+    else:
+        import tkinter as tk
+        from tkinter import messagebox
+
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showinfo(
+            "Tool Lc79 Bet",
+            f"Giao diện web đã chạy tại:\n{url}\n\n(Cài 'pywebview' để mở cửa sổ ứng dụng trực tiếp: pip install pywebview)",
+        )
+        import webbrowser
+        webbrowser.open(url)
+        try:
+            while True:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            pass
+    server.shutdown()
 
 
 if __name__ == "__main__":
