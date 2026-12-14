@@ -1,6 +1,2 @@
-# Tool Lc79 Bet — Python Edition
-# KHÔNG có dependency bên thứ ba.
-# Toàn bộ module dùng đều là thư viện chuẩn của Python.
-#
-# Nếu bạn vẫn muốn pip install cho chắc, file này không cần gì cả:
-# (không có package nào bên dưới)
+Flask>=3.0.0
+gunicorn>=21.0.0
