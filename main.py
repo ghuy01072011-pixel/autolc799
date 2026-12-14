@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 Tool Lc79 Bet — Flask Backend + Frontend (ALL-IN-ONE)
-Toàn bộ logic Python + HTML/CSS/JS gộp trong 1 file duy nhất.
+Đã bỏ VIP section — chỉ hiển thị xuTotal + winTotal.
 Chạy: python main.py  → http://localhost:5000
 Deploy Render: gunicorn main:app --bind 0.0.0.0:$PORT
 """
@@ -91,6 +91,7 @@ def build_fallback_jwt(acc: dict) -> str:
     return f"{header}.{payload}.{sig}"
 
 def build_account_summary(username: str, payload: dict) -> dict:
+    """Trả về đầy đủ field (VIP vẫn có trong response, chỉ không hiển thị trên UI)."""
     decoded = parse_session_key(payload.get('sessionKey', ''))
     ratios_raw = payload.get('levelRatio') or [0, 10, 50, 100, 500, 1000, 5000, 15000, 50000]
     ratios = [float(v) if v else 0.0 for v in ratios_raw]
@@ -291,8 +292,7 @@ def api_login_route():
         acc = build_account_summary(username, data)
         log_success(
             f"[/api/login] LOGIN SUCCESS | nickname={acc['nickname']} | "
-            f"xuTotal={acc['xuTotal']} | winTotal={acc['winTotal']} | "
-            f"vippoint={acc['vippoint']} | VIP={acc['curLevel']}"
+            f"xuTotal={acc['xuTotal']} | winTotal={acc['winTotal']}"
         )
         return jsonify({'ok': True, 'account': acc})
     except Exception as e:
@@ -352,8 +352,7 @@ def api_demo_route():
 
 
 # ============================================================
-# INDEX_HTML — Giao diện gốc nhúng trực tiếp
-# Dùng raw string r"""...""" để giữ nguyên escape sequence của JS
+# INDEX_HTML — Giao diện (đã bỏ toàn bộ VIP)
 # ============================================================
 INDEX_HTML = r"""<!DOCTYPE html>
 <html lang="vi">
@@ -427,7 +426,6 @@ INDEX_HTML = r"""<!DOCTYPE html>
     .swal-card-exit { animation: swalPopOut 0.18s ease-in forwards; }
     .swal-card-shake { animation: swalShake 0.36s ease-in-out; }
     .swal-icon-anim { animation: iconBounce 0.36s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
-    .vip-bar-transition { transition: width 0.7s cubic-bezier(0.22, 1, 0.36, 1); }
     ::-webkit-scrollbar { width: 5px; height: 5px; }
     ::-webkit-scrollbar-track { background: transparent; }
     ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 9999px; }
@@ -445,7 +443,6 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <div class="min-w-0">
           <div class="flex items-center gap-2">
             <span class="font-extrabold text-slate-900 text-sm sm:text-base tracking-tight truncate">Tool Lc79 Bet</span>
-            <span id="header-vip-chip" class="hidden sm:inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold tracking-wide uppercase bg-amber-50 text-amber-700 border border-amber-200/80">VIP 0</span>
           </div>
           <p id="header-subtitle" class="text-[11px] text-slate-500 truncate">LC79 Control Suite</p>
         </div>
@@ -471,6 +468,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
   <main class="flex-1 w-full max-w-3xl mx-auto px-4 sm:px-6 pt-5 pb-28">
     <section id="tab-account-game" class="tab-view space-y-4">
+      <!-- HERO CARD -->
       <div class="bg-white rounded-3xl border border-slate-200/80 p-5 sm:p-6 shadow-card space-y-5">
         <div class="flex items-start justify-between gap-3">
           <div class="flex items-center gap-3.5 min-w-0">
@@ -478,7 +476,6 @@ INDEX_HTML = r"""<!DOCTYPE html>
             <div class="min-w-0">
               <div class="flex items-center gap-2 flex-wrap">
                 <h1 id="hero-nickname" class="text-lg sm:text-xl font-extrabold text-slate-900 tracking-tight truncate">—</h1>
-                <span id="hero-vip-badge" class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold bg-indigo-50 text-indigo-700 border border-indigo-200/70">VIP 0</span>
               </div>
               <p id="hero-username-line" class="text-xs text-slate-500 mt-0.5 truncate">Tài khoản LC79 đang hoạt động</p>
             </div>
@@ -490,21 +487,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
             <span>Cập nhật</span>
           </button>
         </div>
-        <div class="rounded-2xl bg-slate-50/90 border border-slate-200/70 p-4 space-y-2.5">
-          <div class="flex items-center justify-between gap-2 text-xs">
-            <span class="font-bold text-slate-700">Tiến trình VIP Point</span>
-            <span id="vip-progress-percent" class="font-mono font-bold text-indigo-600">0%</span>
-          </div>
-          <div class="w-full h-3 rounded-full bg-white border border-slate-200/90 overflow-hidden p-0.5">
-            <div id="vip-progress-bar" class="h-full rounded-full bg-gradient-to-r from-indigo-600 via-indigo-500 to-amber-400 vip-bar-transition" style="width: 0%"></div>
-          </div>
-          <div class="flex items-center justify-between gap-2 text-[11px] text-slate-500">
-            <span id="vip-point-detail" class="font-mono font-semibold text-slate-700">0 / 0 VIP Point</span>
-            <span id="vip-save-detail" class="font-mono text-slate-500">Lưu: 0</span>
-          </div>
-        </div>
       </div>
 
+      <!-- 2 METRIC CARDS: xuTotal + winTotal -->
       <div class="grid grid-cols-2 gap-3 sm:gap-4">
         <div class="bg-white rounded-2xl border border-slate-200/80 p-4 shadow-card">
           <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Số dư (xuTotal)</p>
@@ -514,16 +499,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
           <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Tổng thắng (winTotal)</p>
           <p id="metric-win-total" class="font-mono text-xl sm:text-2xl font-bold text-emerald-600 mt-1.5">0</p>
         </div>
-        <div class="bg-white rounded-2xl border border-slate-200/80 p-4 shadow-card">
-          <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">VIP Point hiện tại</p>
-          <p id="metric-vip-point" class="font-mono text-xl sm:text-2xl font-bold text-indigo-600 mt-1.5">0</p>
-        </div>
-        <div class="bg-white rounded-2xl border border-slate-200/80 p-4 shadow-card">
-          <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Mốc VIP kế tiếp</p>
-          <p id="metric-next-level-point" class="font-mono text-xl sm:text-2xl font-bold text-amber-600 mt-1.5">0</p>
-        </div>
       </div>
 
+      <!-- META INFO + TOKEN + WSS BEARER -->
       <div class="bg-white rounded-2xl border border-slate-200/80 p-4 sm:p-5 shadow-card space-y-3.5">
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
           <div class="rounded-xl bg-slate-50/80 border border-slate-200/60 px-3.5 py-2.5">
@@ -980,19 +958,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
       const initial = String(acc.nickname || 'L').trim().charAt(0).toUpperCase() || 'L';
       setTxt('hero-avatar-letter', initial);
       setTxt('hero-nickname', acc.nickname);
-      setTxt('hero-vip-badge', `VIP ${acc.curLevel}`);
       setTxt('hero-username-line', `Tài khoản: ${acc.username}`);
       setTxt('metric-xu-total', fmtNum(acc.xuTotal));
       setTxt('metric-win-total', fmtNum(acc.winTotal));
-      setTxt('metric-vip-point', fmtNum(acc.vippoint));
-      setTxt('metric-next-level-point', fmtNum(acc.nextLevelThreshold));
-      const target = Math.max(1, acc.nextLevelThreshold);
-      const pct = Math.min(100, Math.max(0, Math.round((acc.vippoint / target) * 1000) / 10));
-      setTxt('vip-progress-percent', `${pct}%`);
-      setTxt('vip-point-detail', `${fmtNum(acc.vippoint)} / ${fmtNum(acc.nextLevelThreshold)} VIP Point`);
-      setTxt('vip-save-detail', `Lưu: ${fmtNum(acc.vippointSave)}`);
-      const bar = document.getElementById('vip-progress-bar');
-      if (bar) { bar.style.width = '0%'; requestAnimationFrame(() => { bar.style.width = `${pct}%`; }); }
       setTxt('meta-ip-address', acc.ipAddress);
       setTxt('meta-create-time', acc.createTime);
       setTxt('meta-phone-status', acc.phoneNo);
@@ -1003,11 +971,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
       const userPill = document.getElementById('header-user-pill');
       const statusPill = document.getElementById('header-status-pill');
       const statusDot = document.getElementById('header-status-dot');
-      const vipChip = document.getElementById('header-vip-chip');
       const reloginBtn = document.getElementById('header-relogin-btn');
       if (userPill) userPill.classList.remove('hidden');
       setTxt('header-nickname', acc.nickname);
-      if (vipChip) { vipChip.classList.remove('hidden'); vipChip.textContent = `VIP ${acc.curLevel}`; }
       if (statusPill) statusPill.className = 'inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200/80';
       if (statusDot) statusDot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-500';
       setTxt('header-status-label', 'Đã kết nối');
@@ -1161,10 +1127,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
       const statusPill = document.getElementById('header-status-pill');
       const statusDot = document.getElementById('header-status-dot');
       const statusLabel = document.getElementById('header-status-label');
-      const vipChip = document.getElementById('header-vip-chip');
       const reloginBtn = document.getElementById('header-relogin-btn');
       if (userPill) userPill.classList.add('hidden');
-      if (vipChip) vipChip.classList.add('hidden');
       if (reloginBtn) reloginBtn.classList.add('hidden');
       if (statusPill) statusPill.className = 'inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-700 border border-amber-200/80';
       if (statusDot) statusDot.className = 'w-1.5 h-1.5 rounded-full bg-amber-500';
@@ -1261,7 +1225,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
 
 # ============================================================
-# ROOT ROUTE — trả về HTML đã nhúng
+# ROOT ROUTE
 # ============================================================
 @app.route('/')
 def index():
@@ -1274,7 +1238,7 @@ def index():
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
     log_info("=" * 60)
-    log_info("  Tool Lc79 Bet — Flask ALL-IN-ONE")
+    log_info("  Tool Lc79 Bet — Flask ALL-IN-ONE (No VIP)")
     log_info(f"  Listening on http://0.0.0.0:{port}")
     log_info(f"  HTML size: {len(INDEX_HTML)} bytes")
     log_info("=" * 60)
