@@ -156,8 +156,9 @@ def extract_real_bearer(data, raw_text: str):
                 return f"Bearer {cleaned}"
 
     raw = str(raw_text or '')
-    for match in re.finditer(r'(eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+)', raw):
-        return f"Bearer {match.group(1).strip()}"
+    for candidate_text in (raw, urllib.parse.unquote(raw)):
+        for match in re.finditer(r'(eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+)', candidate_text):
+            return f"Bearer {match.group(1).strip()}"
 
     return None
 
@@ -166,34 +167,52 @@ def normalize_bank_items(parsed) -> list:
     if isinstance(parsed, list):
         raw_list = parsed
     elif isinstance(parsed, dict):
-        for k in ['data', 'list', 'banks', 'items', 'wallets']:
+        for k in ['data', 'list', 'banks', 'items', 'wallets', 'rows', 'result', 'listBank', 'records']:
             val = parsed.get(k)
             if isinstance(val, list):
                 raw_list = val
                 break
             if isinstance(val, dict):
-                for sub_k in ['list', 'banks', 'items', 'wallets']:
+                for sub_k in ['list', 'banks', 'items', 'wallets', 'rows', 'listBank', 'records']:
                     if isinstance(val.get(sub_k), list):
                         raw_list = val.get(sub_k)
                         break
+                if raw_list:
+                    break
 
     items = []
     for entry in raw_list:
         if not isinstance(entry, dict):
             continue
         bank_type = str(
-            entry.get('type') or entry.get('bank_code') or entry.get('bank') or entry.get('code') or ''
+            entry.get('type') or entry.get('bank_code') or entry.get('bankCode')
+            or entry.get('bank') or entry.get('code') or entry.get('shortName')
+            or entry.get('short_name') or ''
+        ).strip()
+        bank_name_raw = str(
+            entry.get('bankName') or entry.get('bank_name') or entry.get('bankFullName') or ''
         ).strip()
         wallet_number = str(
-            entry.get('wallet_number') or entry.get('account_number') or entry.get('accountNo') or entry.get('stk') or ''
+            entry.get('wallet_number') or entry.get('account_number') or entry.get('accountNo')
+            or entry.get('bankAccountNumber') or entry.get('bank_account_number')
+            or entry.get('accountNumber') or entry.get('stk') or entry.get('number')
+            or entry.get('cardNumber') or ''
         ).strip()
         wallet_name = str(
-            entry.get('wallet_name') or entry.get('account_name') or entry.get('accountName') or entry.get('owner') or ''
+            entry.get('wallet_name') or entry.get('account_name') or entry.get('accountName')
+            or entry.get('bankAccountName') or entry.get('bank_account_name')
+            or entry.get('owner') or entry.get('fullName') or entry.get('full_name')
+            or entry.get('name') or ''
         ).strip()
-        bank_label = BANK_CODE_LABELS.get(bank_type.lower(), bank_type.upper() or 'Ngân hàng')
+        bank_label = (
+            BANK_CODE_LABELS.get(bank_type.lower())
+            or bank_name_raw
+            or bank_type.upper()
+            or 'Ngân hàng'
+        )
         items.append({
             'id': entry.get('id'),
-            'type': bank_type,
+            'type': bank_type or bank_label,
             'bank_label': bank_label,
             'wallet_number': wallet_number,
             'wallet_name': wallet_name,
@@ -319,8 +338,8 @@ def api_fetch_wss_bearer(access_token: str) -> dict:
 def api_fetch_linked_banks(access_token: str, real_bearer: str = '') -> dict:
     encoded_at = urllib.parse.quote(access_token)
     endpoints = [
-        f"https://gameapi.tele68.com/v1/payment-app/wallet-used?type=bank&cp=R&cl=R&pf=ios&at={encoded_at}",
         f"https://wlb.tele68.com/v1/lobby/payment-info/list-bank/cashout?cp=R&cl=R&pf=ios&at={encoded_at}",
+        f"https://gameapi.tele68.com/v1/payment-app/wallet-used?type=bank&cp=R&cl=R&pf=ios&at={encoded_at}",
     ]
 
     base_headers = {
@@ -334,15 +353,18 @@ def api_fetch_linked_banks(access_token: str, real_bearer: str = '') -> dict:
     }
 
     # Thứ tự thử header:
-    # 1. Không gửi Authorization (chỉ dùng query ?at=...) -> tránh 401 do JWT giả
+    # 1. Gửi Bearer thật (JWT từ wss-bearer hoặc người dùng nhập) nếu có
     # 2. Gửi Bearer = accessToken trực tiếp
-    # 3. Gửi Bearer thật (nếu có JWT thật từ wss-bearer)
-    auth_variants = [
-        ('no-auth', {}),
-        ('bearer-at', {'Authorization': f'Bearer {access_token}'}),
-    ]
+    # 3. Gửi x-access-token / token = accessToken
+    # 4. Không gửi Authorization (chỉ dùng query ?at=...)
+    auth_variants = []
     if real_bearer:
         auth_variants.append(('bearer-jwt', {'Authorization': real_bearer}))
+    auth_variants.extend([
+        ('bearer-at', {'Authorization': f'Bearer {access_token}'}),
+        ('x-access-token', {'x-access-token': access_token, 'Authorization': f'Bearer {access_token}'}),
+        ('no-auth', {}),
+    ])
 
     last_error = 'Không thể lấy danh sách ngân hàng.'
     last_status = 502
@@ -560,8 +582,20 @@ def api_linked_banks_route():
 
         # Bỏ qua bearer nếu đó là JWT giả (fallback) để tránh 401 Unauthorized
         real_bearer = ''
-        if not is_fallback and bearer_raw and bearer_raw.startswith('Bearer eyJ'):
-            real_bearer = bearer_raw
+        if not is_fallback and bearer_raw:
+            cleaned_b = re.sub(r'^Bearer\s+', '', bearer_raw, flags=re.IGNORECASE).strip()
+            if cleaned_b:
+                real_bearer = f'Bearer {cleaned_b}'
+
+        # Nếu chưa có Bearer thật, tự động thử lấy từ saba/game-config trước khi gọi API ngân hàng
+        if not real_bearer:
+            wss_res = api_fetch_wss_bearer(access_token)
+            if wss_res.get('ok'):
+                combined = f"{wss_res.get('header_auth', '')} {wss_res.get('raw', '')}"
+                extracted = extract_real_bearer(wss_res.get('data'), combined)
+                if extracted:
+                    real_bearer = extracted
+                    log_info("[/api/linked-banks] Auto-extracted real Bearer from wss-bearer")
 
         result = api_fetch_linked_banks(access_token, real_bearer=real_bearer)
         if result.get('ok'):

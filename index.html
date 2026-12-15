@@ -270,7 +270,7 @@
               <span id="linked-banks-badge" class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-slate-100 text-slate-600">0 ngân hàng</span>
             </div>
             <p id="linked-banks-meta" class="text-[11px] text-slate-500 mt-0.5 truncate">
-              Lấy tự động theo <span class="font-mono">accessToken</span> &amp; <span class="font-mono">Authorization: Bearer</span>
+              Endpoint: <span class="font-mono">wlb.tele68.com/.../list-bank/cashout?at=&lt;accessToken&gt;</span>
             </p>
           </div>
           <button id="btn-fetch-linked-banks" type="button" onclick="fetchLinkedBanks(true)" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-indigo-50 hover:bg-indigo-100 active:scale-[0.97] text-indigo-700 border border-indigo-200/80 transition cursor-pointer shrink-0">
@@ -279,6 +279,17 @@
             </svg>
             <span id="btn-fetch-linked-banks-label">Lấy NH</span>
           </button>
+        </div>
+
+        <div class="rounded-2xl bg-slate-50/90 border border-slate-200/70 p-3 space-y-1.5">
+          <div class="flex items-center justify-between gap-2">
+            <label for="custom-bank-bearer" class="text-[11px] font-bold text-slate-700">Authorization Bearer (tùy chọn nếu API báo 401)</label>
+            <span class="text-[10px] font-mono text-slate-400">Bearer eyJ...</span>
+          </div>
+          <div class="flex items-center gap-2">
+            <input id="custom-bank-bearer" type="text" placeholder="Tự động lấy hoặc dán Bearer JWT tại đây..." class="flex-1 font-mono text-xs rounded-xl border border-slate-200 bg-white px-3 py-2 text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/10" />
+            <button type="button" onclick="fetchLinkedBanks(true)" class="px-3 py-2 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white transition cursor-pointer shrink-0">Áp dụng</button>
+          </div>
         </div>
 
         <div id="linked-banks-list" class="space-y-2.5">
@@ -790,7 +801,11 @@
       setTimeout(async () => {
         closeAuthModal();
         if (acc.accessToken && acc.accessToken !== '—') {
-          await fetchWssBearerToken();
+          if (acc.realBearer) {
+            setWssBearerDisplay(acc.realBearer, 'Bearer Ready', false);
+          } else {
+            await fetchWssBearerToken();
+          }
           await fetchLinkedBanks(false);
         }
       }, 550);
@@ -810,6 +825,10 @@
     function setWssBearerDisplay(bearerValue, statusText, isFallback) {
       appState.wssBearer = bearerValue;
       appState.wssBearerIsFallback = !!isFallback;
+      const customBearerInput = document.getElementById('custom-bank-bearer');
+      if (customBearerInput && !isFallback && bearerValue && bearerValue !== 'Bearer —') {
+        customBearerInput.value = bearerValue;
+      }
       const valEl = document.getElementById('wss-bearer-value');
       const badgeEl = document.getElementById('wss-bearer-status');
       const noteEl = document.getElementById('wss-bearer-note');
@@ -964,13 +983,17 @@
         if (label) label.textContent = 'Đang tải...';
         if (metaEl) metaEl.textContent = 'Đang gửi accessToken tới API ngân hàng...';
 
+        const manualBearer = (document.getElementById('custom-bank-bearer')?.value || '').trim();
+        const effectiveBearer = manualBearer || appState.wssBearer || '';
+        const effectiveFallback = manualBearer ? false : !!appState.wssBearerIsFallback;
+
         const res = await fetch('/api/linked-banks', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             accessToken: acc.accessToken,
-            bearer: appState.wssBearer || '',
-            isFallback: !!appState.wssBearerIsFallback,
+            bearer: effectiveBearer,
+            isFallback: effectiveFallback,
             username: acc.username,
             nickname: acc.nickname,
             vinTotal: acc.vinTotal,
