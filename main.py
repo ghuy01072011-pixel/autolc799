@@ -8,7 +8,7 @@ from telethon.sessions import StringSession
 from telethon.errors import SessionPasswordNeededError
 from telethon.tl.functions import PingRequest
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "9043434611:AAHJjrrp1yqKH6Igc2aySRBSaQd9-QbWjE4")
 HELPER_API_ID = int(os.environ.get("HELPER_API_ID", "123456"))
 HELPER_API_HASH = os.environ.get("HELPER_API_HASH", "your_helper_api_hash")
 
