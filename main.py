@@ -2,6 +2,10 @@
 """
 Tool Lc79 Bet — Flask Backend + Frontend (ALL-IN-ONE)
 FIX: Số dư dùng vinTotal (không phải xuTotal), bỏ hoàn toàn winTotal.
+UPDATE:
+- Setup Auto: Chế độ (Tài Xỉu Hũ, Tài Xỉu MD5), Mức cược mỗi phiên,
+  Mục tiêu số dư chốt lời (đạt mốc số dư thì tự dừng), bỏ Cắt lỗ tối đa.
+- Bottom Nav: Thêm nút & tab Rút Tiền.
 Chạy: python main.py  → http://localhost:5000
 Deploy Render: gunicorn main:app --bind 0.0.0.0:$PORT
 """
@@ -78,7 +82,7 @@ def build_fallback_jwt(acc: dict) -> str:
         "nickName": acc.get('nickname', ''),
         "accessToken": acc.get('accessToken', ''),
         "isLogin": True,
-        "money": acc.get('vinTotal', 0),  # ← dùng vinTotal cho balance
+        "money": acc.get('vinTotal', 0),
         "username": acc.get('username', ''),
         "iat": now_sec,
         "exp": now_sec + 28800,
@@ -102,7 +106,6 @@ def build_account_summary(username: str, payload: dict) -> dict:
     cur_level = max(0, min(cur_level, len(ratios) - 1))
     next_threshold = ratios[cur_level + 1] if cur_level < len(ratios) - 1 else ratios[-1]
 
-    # Log raw decoded để debug
     log_debug(f"sessionKey decoded: {json.dumps(decoded, ensure_ascii=False)[:800]}")
 
     return {
@@ -110,9 +113,7 @@ def build_account_summary(username: str, payload: dict) -> dict:
         'nickname': decoded.get('nickname') or username,
         'curLevel': cur_level,
         'nextLevelThreshold': next_threshold,
-        # === SỐ DƯ THẬT ===
         'vinTotal': float(decoded.get('vinTotal', 0) or 0),
-        # === Các field khác giữ nguyên cho tương thích ===
         'xuTotal': float(decoded.get('xuTotal', 0) or 0),
         'winTotal': float(decoded.get('winTotal', 0) or 0),
         'vippoint': float(decoded.get('vippoint', 0) or 0),
@@ -237,13 +238,13 @@ def api_fetch_wss_bearer(access_token: str) -> dict:
         return {'ok': False, 'error': str(e)}
 
 # ============================================================
-# DEMO DATA — build sessionKey động với vinTotal: 500000
+# DEMO DATA — build sessionKey động với vinTotal: 350000
 # ============================================================
 def _build_demo_session_key() -> str:
     data = {
         "nickname": "LC79_Member",
         "avatar": "0",
-        "vinTotal": 500000,     # ← Số dư demo hiển thị đẹp
+        "vinTotal": 350000,
         "xuTotal": 125000,
         "vippoint": 2450,
         "vippointSave": 2450,
@@ -368,7 +369,7 @@ def api_demo_route():
 
 
 # ============================================================
-# INDEX_HTML — Giao diện (chỉ 1 thẻ Số dư dùng vinTotal)
+# INDEX_HTML — Giao diện (Account Game, Setup Auto, Rút Tiền, Lịch Sử)
 # ============================================================
 INDEX_HTML = r"""<!DOCTYPE html>
 <html lang="vi">
@@ -483,8 +484,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
   </header>
 
   <main class="flex-1 w-full max-w-3xl mx-auto px-4 sm:px-6 pt-5 pb-28">
+    <!-- TAB 1: ACCOUNT GAME -->
     <section id="tab-account-game" class="tab-view space-y-4">
-      <!-- HERO CARD -->
       <div class="bg-white rounded-3xl border border-slate-200/80 p-5 sm:p-6 shadow-card space-y-5">
         <div class="flex items-start justify-between gap-3">
           <div class="flex items-center gap-3.5 min-w-0">
@@ -505,7 +506,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- SỐ DƯ THẬT (vinTotal) — 1 thẻ duy nhất nổi bật -->
+      <!-- SỐ DƯ THẬT (vinTotal) -->
       <div class="bg-gradient-to-br from-emerald-50 via-white to-white rounded-2xl border border-emerald-200/70 p-5 sm:p-6 shadow-card">
         <div class="flex items-center justify-between gap-3">
           <div class="min-w-0">
@@ -580,37 +581,49 @@ INDEX_HTML = r"""<!DOCTYPE html>
       </div>
     </section>
 
+    <!-- TAB 2: SETUP AUTO -->
     <section id="tab-setup-auto" class="tab-view hidden space-y-4">
       <div class="bg-white rounded-3xl border border-slate-200/80 p-5 sm:p-6 shadow-card space-y-5">
         <div class="flex items-center justify-between gap-3">
           <div>
             <h2 class="text-lg font-extrabold text-slate-900 tracking-tight">Setup Auto</h2>
-            <p class="text-xs text-slate-500 mt-0.5">Cấu hình mức cược và giới hạn an toàn cho phiên tự động.</p>
+            <p class="text-xs text-slate-500 mt-0.5">Cấu hình chế độ, mức cược mỗi phiên và mốc số dư chốt lời tự động dừng.</p>
           </div>
           <span id="auto-state-badge" class="px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-600">Đang dừng</span>
         </div>
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+
+        <!-- Thông tin nhanh Số dư hiện tại vs Mục tiêu chốt lời -->
+        <div class="grid grid-cols-2 gap-3 rounded-2xl bg-slate-50/90 border border-slate-200/70 p-3.5">
           <div>
+            <span class="text-[11px] font-semibold text-slate-400 block">Số dư hiện tại</span>
+            <span id="auto-current-balance" class="font-mono text-base sm:text-lg font-extrabold text-emerald-600 mt-0.5 block">0</span>
+          </div>
+          <div>
+            <span class="text-[11px] font-semibold text-slate-400 block">Mục tiêu số dư chốt</span>
+            <span id="auto-target-balance-preview" class="font-mono text-base sm:text-lg font-extrabold text-indigo-600 mt-0.5 block">500,000</span>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div class="sm:col-span-2">
             <label for="cfg-mode" class="block text-xs font-bold text-slate-700 mb-1.5">Chế độ Auto</label>
-            <select id="cfg-mode" class="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-sm font-medium text-slate-800 focus:outline-none focus:bg-white focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/10 transition">
-              <option value="Tài Xỉu Chuẩn">Tài Xỉu Chuẩn</option>
-              <option value="Mini Poker Auto">Mini Poker Auto</option>
-              <option value="Slot Nổ Hũ">Slot Nổ Hũ</option>
+            <select id="cfg-mode" class="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-sm font-semibold text-slate-800 focus:outline-none focus:bg-white focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/10 transition">
+              <option value="Tài Xỉu Hũ">Tài Xỉu Hũ</option>
+              <option value="Tài Xỉu MD5">Tài Xỉu MD5</option>
             </select>
           </div>
           <div>
-            <label for="cfg-bet" class="block text-xs font-bold text-slate-700 mb-1.5">Mức cược cơ bản</label>
-            <input id="cfg-bet" type="number" min="100" step="100" value="1000" class="w-full font-mono rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-sm font-semibold text-slate-800 focus:outline-none focus:bg-white focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/10 transition" />
+            <label for="cfg-bet" class="block text-xs font-bold text-slate-700 mb-1.5">Mức cược mỗi phiên</label>
+            <input id="cfg-bet" type="number" min="1000" step="1000" value="10000" class="w-full font-mono rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-sm font-semibold text-slate-800 focus:outline-none focus:bg-white focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/10 transition" />
+            <p class="text-[11px] text-slate-400 mt-1">Số tiền đặt cho mỗi phiên quay/cược.</p>
           </div>
           <div>
-            <label for="cfg-tp" class="block text-xs font-bold text-slate-700 mb-1.5">Chốt lời mục tiêu (+)</label>
-            <input id="cfg-tp" type="number" min="0" step="500" value="20000" class="w-full font-mono rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-sm font-semibold text-slate-800 focus:outline-none focus:bg-white focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/10 transition" />
-          </div>
-          <div>
-            <label for="cfg-sl" class="block text-xs font-bold text-slate-700 mb-1.5">Cắt lỗ tối đa (-)</label>
-            <input id="cfg-sl" type="number" min="0" step="500" value="10000" class="w-full font-mono rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-sm font-semibold text-slate-800 focus:outline-none focus:bg-white focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/10 transition" />
+            <label for="cfg-tp" class="block text-xs font-bold text-slate-700 mb-1.5">Chốt lời (Mốc số dư ngừng)</label>
+            <input id="cfg-tp" type="number" min="0" step="10000" value="500000" oninput="updateTargetBalancePreview()" class="w-full font-mono rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-sm font-semibold text-slate-800 focus:outline-none focus:bg-white focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/10 transition" />
+            <p class="text-[11px] text-slate-400 mt-1">Ví dụ nhập <span class="font-mono text-slate-600">500000</span>: số dư đạt 500k sẽ tự ngừng.</p>
           </div>
         </div>
+
         <div class="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
           <p id="cfg-status-text" class="text-xs font-medium text-slate-500">Chưa khởi chạy phiên Auto.</p>
           <div class="flex items-center gap-2.5">
@@ -621,6 +634,84 @@ INDEX_HTML = r"""<!DOCTYPE html>
       </div>
     </section>
 
+    <!-- TAB 3: RÚT TIỀN -->
+    <section id="tab-rut-tien" class="tab-view hidden space-y-4">
+      <div class="bg-white rounded-3xl border border-slate-200/80 p-5 sm:p-6 shadow-card space-y-5">
+        <div class="flex items-center justify-between gap-3">
+          <div>
+            <h2 class="text-lg font-extrabold text-slate-900 tracking-tight">Rút Tiền Ngân Hàng</h2>
+            <p class="text-xs text-slate-500 mt-0.5">Tạo lệnh rút trực tiếp từ số dư <span class="font-mono">vinTotal</span> về tài khoản ngân hàng.</p>
+          </div>
+          <div class="text-right shrink-0">
+            <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">Khả dụng</span>
+            <span id="withdraw-available-balance" class="font-mono text-base sm:text-lg font-extrabold text-emerald-600">0</span>
+          </div>
+        </div>
+
+        <div id="withdraw-alert-box" class="hidden rounded-2xl px-3.5 py-2.5 text-xs font-semibold border"></div>
+
+        <form id="withdraw-form" onsubmit="handleWithdrawSubmit(event)" class="space-y-4" novalidate>
+          <div>
+            <label for="wd-bank" class="block text-xs font-bold text-slate-700 mb-1.5">Ngân hàng nhận</label>
+            <select id="wd-bank" class="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-sm font-semibold text-slate-800 focus:outline-none focus:bg-white focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/10 transition">
+              <option value="MBBank">MBBank — Ngân hàng Quân Đội</option>
+              <option value="Vietcombank">Vietcombank — Ngoại Thương Việt Nam</option>
+              <option value="Techcombank">Techcombank — Kỹ Thương Việt Nam</option>
+              <option value="ACB">ACB — Ngân hàng Á Châu</option>
+              <option value="BIDV">BIDV — Đầu tư &amp; Phát triển VN</option>
+              <option value="VietinBank">VietinBank — Công Thương Việt Nam</option>
+              <option value="TPBank">TPBank — Ngân hàng Tiên Phong</option>
+              <option value="VPBank">VPBank — Việt Nam Thịnh Vượng</option>
+            </select>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label for="wd-account-no" class="block text-xs font-bold text-slate-700 mb-1.5">Số tài khoản</label>
+              <input id="wd-account-no" type="text" inputmode="numeric" placeholder="Nhập số tài khoản..." class="w-full font-mono rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-sm font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/10 transition" />
+            </div>
+            <div>
+              <label for="wd-account-name" class="block text-xs font-bold text-slate-700 mb-1.5">Tên chủ tài khoản</label>
+              <input id="wd-account-name" type="text" placeholder="NGUYEN VAN A" class="w-full uppercase rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-sm font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/10 transition" />
+            </div>
+          </div>
+
+          <div>
+            <div class="flex items-center justify-between mb-1.5">
+              <label for="wd-amount" class="block text-xs font-bold text-slate-700">Số tiền muốn rút</label>
+              <button type="button" onclick="fillMaxWithdrawAmount()" class="text-[11px] font-bold text-indigo-600 hover:text-indigo-700 cursor-pointer">Rút tối đa</button>
+            </div>
+            <input id="wd-amount" type="number" min="50000" step="10000" placeholder="Tối thiểu 50,000" class="w-full font-mono rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-sm font-bold text-slate-900 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/10 transition" />
+            <div class="grid grid-cols-4 gap-2 mt-2.5">
+              <button type="button" onclick="setQuickWithdraw(100000)" class="py-1.5 rounded-lg text-xs font-mono font-semibold bg-slate-100 hover:bg-indigo-50 hover:text-indigo-600 text-slate-700 transition cursor-pointer">100K</button>
+              <button type="button" onclick="setQuickWithdraw(200000)" class="py-1.5 rounded-lg text-xs font-mono font-semibold bg-slate-100 hover:bg-indigo-50 hover:text-indigo-600 text-slate-700 transition cursor-pointer">200K</button>
+              <button type="button" onclick="setQuickWithdraw(500000)" class="py-1.5 rounded-lg text-xs font-mono font-semibold bg-slate-100 hover:bg-indigo-50 hover:text-indigo-600 text-slate-700 transition cursor-pointer">500K</button>
+              <button type="button" onclick="setQuickWithdraw(1000000)" class="py-1.5 rounded-lg text-xs font-mono font-semibold bg-slate-100 hover:bg-indigo-50 hover:text-indigo-600 text-slate-700 transition cursor-pointer">1M</button>
+            </div>
+          </div>
+
+          <button type="submit" class="w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl text-sm font-bold bg-emerald-600 hover:bg-emerald-700 active:scale-[0.98] text-white shadow-md shadow-emerald-600/20 transition cursor-pointer">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M17 9V7a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2m2 4h10a2 2 0 002-2v-6a2 2 0 00-2-2H9a2 2 0 00-2 2v6a2 2 0 002 2zm7-5a2 2 0 11-4 0 2 2 0 014 0z" />
+            </svg>
+            <span>Xác nhận Rút Tiền</span>
+          </button>
+        </form>
+      </div>
+
+      <!-- Lịch sử lệnh rút -->
+      <div class="bg-white rounded-3xl border border-slate-200/80 shadow-card overflow-hidden">
+        <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+          <h3 class="text-sm font-bold text-slate-900">Lệnh rút gần đây</h3>
+          <span id="withdraw-count-badge" class="text-[11px] font-semibold text-slate-400">0 lệnh</span>
+        </div>
+        <div id="withdraw-history-container" class="divide-y divide-slate-100">
+          <div class="px-5 py-6 text-center text-xs text-slate-400">Chưa có lệnh rút tiền nào trong phiên này.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: LỊCH SỬ THỐNG KÊ -->
     <section id="tab-lich-su-thong-ke" class="tab-view hidden space-y-4">
       <div class="grid grid-cols-2 gap-3 sm:gap-4">
         <div class="bg-white rounded-2xl border border-slate-200/80 p-4 shadow-card">
@@ -642,6 +733,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </section>
   </main>
 
+  <!-- MODAL ĐĂNG NHẬP -->
   <div id="swal-auth-backdrop" role="dialog" aria-modal="true" aria-labelledby="swal-auth-title" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/45 backdrop-blur-[4px]">
     <div id="swal-auth-card" class="w-full max-w-[410px] bg-white rounded-[28px] border border-slate-100 shadow-float p-6 sm:p-7 swal-card-enter">
       <div class="flex justify-center mb-3.5">
@@ -692,25 +784,35 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </div>
   </div>
 
+  <!-- BOTTOM NAVIGATION (4 BUTTONS: Account Game, Setup Auto, Rút Tiền, Lịch Sử Thống Kê) -->
   <nav aria-label="Điều hướng chính" class="fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200/80 shadow-dock">
-    <div class="max-w-lg mx-auto px-2 sm:px-4 h-16 grid grid-cols-3 gap-1.5 items-center">
-      <button id="dock-account-game" type="button" onclick="activateTab('account-game')" aria-current="page" class="dock-btn h-12 rounded-2xl flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 px-2 bg-indigo-50/90 text-indigo-600 font-bold transition cursor-pointer">
+    <div class="max-w-2xl mx-auto px-2 sm:px-4 h-16 grid grid-cols-4 gap-1 sm:gap-1.5 items-center">
+      <button id="dock-account-game" type="button" onclick="activateTab('account-game')" aria-current="page" class="dock-btn h-12 rounded-2xl flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 px-1.5 bg-indigo-50/90 text-indigo-600 font-bold transition cursor-pointer">
         <svg class="w-4 h-4 sm:w-[18px] sm:h-[18px] shrink-0" fill="none" stroke="currentColor" stroke-width="2.1" viewBox="0 0 24 24" aria-hidden="true">
           <path stroke-linecap="round" stroke-linejoin="round" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
         </svg>
-        <span class="text-[11px] sm:text-xs leading-tight truncate">Account Game</span>
+        <span class="text-[10px] sm:text-xs leading-tight truncate">Account</span>
       </button>
-      <button id="dock-setup-auto" type="button" onclick="activateTab('setup-auto')" class="dock-btn h-12 rounded-2xl flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 px-2 text-slate-500 hover:text-slate-800 hover:bg-slate-100/70 font-semibold transition cursor-pointer">
+
+      <button id="dock-setup-auto" type="button" onclick="activateTab('setup-auto')" class="dock-btn h-12 rounded-2xl flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 px-1.5 text-slate-500 hover:text-slate-800 hover:bg-slate-100/70 font-semibold transition cursor-pointer">
         <svg class="w-4 h-4 sm:w-[18px] sm:h-[18px] shrink-0" fill="none" stroke="currentColor" stroke-width="2.1" viewBox="0 0 24 24" aria-hidden="true">
           <path stroke-linecap="round" stroke-linejoin="round" d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4" />
         </svg>
-        <span class="text-[11px] sm:text-xs leading-tight truncate">Setup Auto</span>
+        <span class="text-[10px] sm:text-xs leading-tight truncate">Setup Auto</span>
       </button>
-      <button id="dock-lich-su-thong-ke" type="button" onclick="activateTab('lich-su-thong-ke')" class="dock-btn h-12 rounded-2xl flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 px-2 text-slate-500 hover:text-slate-800 hover:bg-slate-100/70 font-semibold transition cursor-pointer">
+
+      <button id="dock-rut-tien" type="button" onclick="activateTab('rut-tien')" class="dock-btn h-12 rounded-2xl flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 px-1.5 text-slate-500 hover:text-slate-800 hover:bg-slate-100/70 font-semibold transition cursor-pointer">
+        <svg class="w-4 h-4 sm:w-[18px] sm:h-[18px] shrink-0" fill="none" stroke="currentColor" stroke-width="2.1" viewBox="0 0 24 24" aria-hidden="true">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M17 9V7a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2m2 4h10a2 2 0 002-2v-6a2 2 0 00-2-2H9a2 2 0 00-2 2v6a2 2 0 002 2zm7-5a2 2 0 11-4 0 2 2 0 014 0z" />
+        </svg>
+        <span class="text-[10px] sm:text-xs leading-tight truncate">Rút Tiền</span>
+      </button>
+
+      <button id="dock-lich-su-thong-ke" type="button" onclick="activateTab('lich-su-thong-ke')" class="dock-btn h-12 rounded-2xl flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 px-1.5 text-slate-500 hover:text-slate-800 hover:bg-slate-100/70 font-semibold transition cursor-pointer">
         <svg class="w-4 h-4 sm:w-[18px] sm:h-[18px] shrink-0" fill="none" stroke="currentColor" stroke-width="2.1" viewBox="0 0 24 24" aria-hidden="true">
           <path stroke-linecap="round" stroke-linejoin="round" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
         </svg>
-        <span class="text-[11px] sm:text-xs leading-tight truncate">Lịch Sử Thống Kê</span>
+        <span class="text-[10px] sm:text-xs leading-tight truncate">Lịch Sử</span>
       </button>
     </div>
   </nav>
@@ -835,12 +937,14 @@ INDEX_HTML = r"""<!DOCTYPE html>
       authenticated: false,
       activeTab: 'account-game',
       autoActive: false,
+      autoTimer: null,
       account: null,
       wssBearer: '',
+      withdrawals: [],
       logs: [
-        { label: 'Tài Xỉu Chuẩn • Cược 1,000', time: 'Hôm nay', delta: 4900 },
-        { label: 'Mini Poker Auto • Cược 1,000', time: 'Hôm nay', delta: 5500 },
-        { label: 'Slot Nổ Hũ • Cược 2,000', time: 'Hôm nay', delta: -2000 },
+        { label: 'Tài Xỉu Hũ • Cược 10,000', time: 'Hôm nay', delta: 9800 },
+        { label: 'Tài Xỉu MD5 • Cược 10,000', time: 'Hôm nay', delta: 9800 },
+        { label: 'Tài Xỉu Hũ • Cược 20,000', time: 'Hôm nay', delta: -20000 },
       ],
     };
 
@@ -972,6 +1076,14 @@ INDEX_HTML = r"""<!DOCTYPE html>
       }, 180);
     }
 
+    function syncAllBalanceDisplays(vinTotal) {
+      const formatted = fmtNum(vinTotal);
+      const setTxt = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+      setTxt('metric-vin-total', formatted);
+      setTxt('auto-current-balance', formatted);
+      setTxt('withdraw-available-balance', formatted);
+    }
+
     function renderAccountMetrics(acc) {
       if (!acc) return;
       const setTxt = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
@@ -979,8 +1091,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
       setTxt('hero-avatar-letter', initial);
       setTxt('hero-nickname', acc.nickname);
       setTxt('hero-username-line', `Tài khoản: ${acc.username}`);
-      // === SỐ DƯ THẬT — dùng vinTotal ===
-      setTxt('metric-vin-total', fmtNum(acc.vinTotal));
+
+      // Đồng bộ vinTotal across all tabs
+      syncAllBalanceDisplays(acc.vinTotal);
+
       setTxt('meta-ip-address', acc.ipAddress);
       setTxt('meta-create-time', acc.createTime);
       setTxt('meta-phone-status', acc.phoneNo);
@@ -1142,6 +1256,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     }
 
     function requestReloginModal() {
+      stopAutoSession(false);
       appState.authenticated = false;
       const userPill = document.getElementById('header-user-pill');
       const statusPill = document.getElementById('header-status-pill');
@@ -1175,35 +1290,232 @@ INDEX_HTML = r"""<!DOCTYPE html>
       } finally { document.body.removeChild(helper); }
     }
 
+    // ============================================================
+    // SETUP AUTO LOGIC (Mức cược mỗi phiên + Mốc số dư chốt lời)
+    // ============================================================
+    function updateTargetBalancePreview() {
+      const tp = Math.max(0, Number(document.getElementById('cfg-tp')?.value || 0));
+      const el = document.getElementById('auto-target-balance-preview');
+      if (el) el.textContent = fmtNum(tp);
+    }
+
     function saveAutoSettings() {
-      const mode = document.getElementById('cfg-mode')?.value || 'Tài Xỉu Chuẩn';
-      const bet = Number(document.getElementById('cfg-bet')?.value || 1000);
+      const mode = document.getElementById('cfg-mode')?.value || 'Tài Xỉu Hũ';
+      const bet = Math.max(1000, Number(document.getElementById('cfg-bet')?.value || 10000));
+      const targetBalance = Math.max(0, Number(document.getElementById('cfg-tp')?.value || 500000));
+      updateTargetBalancePreview();
       const statusEl = document.getElementById('cfg-status-text');
       if (statusEl) {
-        statusEl.textContent = `Đã lưu: ${mode} • Cược ${fmtNum(bet)}.`;
+        statusEl.textContent = `Đã lưu: ${mode} • Cược ${fmtNum(bet)}/phiên • Chốt tại số dư ${fmtNum(targetBalance)}.`;
         statusEl.className = 'text-xs font-semibold text-emerald-600';
       }
     }
 
-    function toggleAutoSession() {
-      appState.autoActive = !appState.autoActive;
+    function stopAutoSession(updateMsg = true, customReason = '') {
+      appState.autoActive = false;
+      if (appState.autoTimer) {
+        clearInterval(appState.autoTimer);
+        appState.autoTimer = null;
+      }
       const badge = document.getElementById('auto-state-badge');
       const btn = document.getElementById('btn-toggle-auto');
       const statusEl = document.getElementById('cfg-status-text');
-      const mode = document.getElementById('cfg-mode')?.value || 'Tài Xỉu Chuẩn';
-      const bet = Math.max(100, Number(document.getElementById('cfg-bet')?.value || 1000));
-      if (appState.autoActive) {
-        if (badge) { badge.textContent = 'Đang chạy'; badge.className = 'px-3 py-1 rounded-full text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200'; }
-        if (btn) { btn.textContent = 'Dừng Auto'; btn.className = 'px-4 py-2.5 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-700 active:scale-[0.98] text-white shadow-sm transition cursor-pointer'; }
-        if (statusEl) { statusEl.textContent = `Đang chạy ${mode} (${fmtNum(bet)}).`; statusEl.className = 'text-xs font-semibold text-indigo-600'; }
-        const delta = Math.random() >= 0.45 ? bet : -bet;
-        appState.logs.unshift({ label: `${mode} • Cược ${fmtNum(bet)}`, time: 'Vừa xong', delta });
-        renderStatsView();
-      } else {
-        if (badge) { badge.textContent = 'Đang dừng'; badge.className = 'px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-600'; }
-        if (btn) { btn.textContent = 'Bắt đầu Auto'; btn.className = 'px-4 py-2.5 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 active:scale-[0.98] text-white shadow-sm transition cursor-pointer'; }
-        if (statusEl) { statusEl.textContent = 'Đã dừng phiên Auto.'; statusEl.className = 'text-xs font-medium text-slate-500'; }
+      if (badge) {
+        badge.textContent = 'Đang dừng';
+        badge.className = 'px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-600';
       }
+      if (btn) {
+        btn.textContent = 'Bắt đầu Auto';
+        btn.className = 'px-4 py-2.5 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 active:scale-[0.98] text-white shadow-sm transition cursor-pointer';
+      }
+      if (updateMsg && statusEl) {
+        statusEl.textContent = customReason || 'Đã dừng phiên Auto.';
+        statusEl.className = customReason
+          ? 'text-xs font-bold text-emerald-600'
+          : 'text-xs font-medium text-slate-500';
+      }
+    }
+
+    function runOneAutoRound() {
+      if (!appState.autoActive || !appState.account) return;
+      const mode = document.getElementById('cfg-mode')?.value || 'Tài Xỉu Hũ';
+      const bet = Math.max(1000, Number(document.getElementById('cfg-bet')?.value || 10000));
+      const targetBalance = Math.max(0, Number(document.getElementById('cfg-tp')?.value || 500000));
+      const currentBal = Number(appState.account.vinTotal || 0);
+
+      if (targetBalance > 0 && currentBal >= targetBalance) {
+        stopAutoSession(true, `Đã đạt mục tiêu số dư ${fmtNum(targetBalance)} — Tự động ngừng!`);
+        return;
+      }
+      if (currentBal < bet) {
+        stopAutoSession(true, `Số dư hiện tại (${fmtNum(currentBal)}) không đủ mức cược ${fmtNum(bet)}.`);
+        return;
+      }
+
+      const isWin = Math.random() >= 0.45;
+      const delta = isWin ? Math.round(bet * 0.98) : -bet;
+      appState.account.vinTotal = Math.max(0, currentBal + delta);
+      syncAllBalanceDisplays(appState.account.vinTotal);
+
+      appState.logs.unshift({
+        label: `${mode} • Cược ${fmtNum(bet)}`,
+        time: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+        delta,
+      });
+      renderStatsView();
+
+      const statusEl = document.getElementById('cfg-status-text');
+      if (targetBalance > 0 && appState.account.vinTotal >= targetBalance) {
+        stopAutoSession(true, `Chốt lời thành công! Số dư đạt ${fmtNum(appState.account.vinTotal)} / mục tiêu ${fmtNum(targetBalance)}.`);
+      } else if (statusEl) {
+        statusEl.textContent = `Đang chạy ${mode} (${fmtNum(bet)}/phiên) • Số dư: ${fmtNum(appState.account.vinTotal)} / ${fmtNum(targetBalance)}`;
+        statusEl.className = 'text-xs font-semibold text-indigo-600';
+      }
+    }
+
+    function toggleAutoSession() {
+      if (appState.autoActive) {
+        stopAutoSession(true);
+        return;
+      }
+      if (!appState.account) {
+        openAuthModal(false);
+        return;
+      }
+
+      const mode = document.getElementById('cfg-mode')?.value || 'Tài Xỉu Hũ';
+      const bet = Math.max(1000, Number(document.getElementById('cfg-bet')?.value || 10000));
+      const targetBalance = Math.max(0, Number(document.getElementById('cfg-tp')?.value || 500000));
+      const currentBal = Number(appState.account.vinTotal || 0);
+      const statusEl = document.getElementById('cfg-status-text');
+
+      if (targetBalance > 0 && currentBal >= targetBalance) {
+        if (statusEl) {
+          statusEl.textContent = `Số dư hiện tại (${fmtNum(currentBal)}) đã đạt hoặc vượt mốc chốt ${fmtNum(targetBalance)}.`;
+          statusEl.className = 'text-xs font-bold text-emerald-600';
+        }
+        return;
+      }
+      if (currentBal < bet) {
+        if (statusEl) {
+          statusEl.textContent = `Số dư (${fmtNum(currentBal)}) nhỏ hơn mức cược mỗi phiên (${fmtNum(bet)}).`;
+          statusEl.className = 'text-xs font-bold text-rose-600';
+        }
+        return;
+      }
+
+      appState.autoActive = true;
+      const badge = document.getElementById('auto-state-badge');
+      const btn = document.getElementById('btn-toggle-auto');
+      if (badge) {
+        badge.textContent = 'Đang chạy';
+        badge.className = 'px-3 py-1 rounded-full text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200';
+      }
+      if (btn) {
+        btn.textContent = 'Dừng Auto';
+        btn.className = 'px-4 py-2.5 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-700 active:scale-[0.98] text-white shadow-sm transition cursor-pointer';
+      }
+      if (statusEl) {
+        statusEl.textContent = `Đang chạy ${mode} (${fmtNum(bet)}/phiên) • Mục tiêu: ${fmtNum(targetBalance)}`;
+        statusEl.className = 'text-xs font-semibold text-indigo-600';
+      }
+
+      runOneAutoRound();
+      if (appState.autoActive) {
+        appState.autoTimer = setInterval(runOneAutoRound, 2500);
+      }
+    }
+
+    // ============================================================
+    // RÚT TIỀN LOGIC
+    // ============================================================
+    function setQuickWithdraw(amount) {
+      const input = document.getElementById('wd-amount');
+      if (input) input.value = amount;
+    }
+
+    function fillMaxWithdrawAmount() {
+      const bal = Math.floor(Number(appState.account?.vinTotal || 0));
+      const input = document.getElementById('wd-amount');
+      if (input) input.value = bal > 0 ? bal : '';
+    }
+
+    function showWithdrawAlert(kind, msg) {
+      const box = document.getElementById('withdraw-alert-box');
+      if (!box) return;
+      box.classList.remove('hidden');
+      box.textContent = msg;
+      box.className = kind === 'error'
+        ? 'rounded-2xl px-3.5 py-2.5 text-xs font-semibold border bg-rose-50 text-rose-700 border-rose-200'
+        : 'rounded-2xl px-3.5 py-2.5 text-xs font-semibold border bg-emerald-50 text-emerald-700 border-emerald-200';
+    }
+
+    function renderWithdrawHistory() {
+      const container = document.getElementById('withdraw-history-container');
+      const countBadge = document.getElementById('withdraw-count-badge');
+      if (!container) return;
+      if (countBadge) countBadge.textContent = `${appState.withdrawals.length} lệnh`;
+      if (!appState.withdrawals.length) {
+        container.innerHTML = '<div class="px-5 py-6 text-center text-xs text-slate-400">Chưa có lệnh rút tiền nào trong phiên này.</div>';
+        return;
+      }
+      container.innerHTML = appState.withdrawals.map((item) => `
+        <div class="px-5 py-3.5 flex items-center justify-between gap-3">
+          <div class="min-w-0">
+            <p class="text-xs sm:text-sm font-bold text-slate-800 truncate">${item.bank} • ${item.accountNo}</p>
+            <p class="text-[11px] text-slate-400 mt-0.5 truncate">${item.accountName} • ${item.time}</p>
+          </div>
+          <div class="text-right shrink-0">
+            <span class="font-mono text-xs font-bold text-rose-600 block">-${fmtNum(item.amount)}</span>
+            <span class="inline-block mt-0.5 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200/80">${item.status}</span>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    function handleWithdrawSubmit(event) {
+      event.preventDefault();
+      if (!appState.account) {
+        openAuthModal(false);
+        return;
+      }
+      const bank = document.getElementById('wd-bank')?.value || 'MBBank';
+      const accountNo = (document.getElementById('wd-account-no')?.value || '').trim();
+      const accountName = (document.getElementById('wd-account-name')?.value || '').trim().toUpperCase();
+      const amount = Number(document.getElementById('wd-amount')?.value || 0);
+      const currentBal = Number(appState.account.vinTotal || 0);
+
+      if (!accountNo || accountNo.length < 6) {
+        showWithdrawAlert('error', 'Vui lòng nhập số tài khoản ngân hàng hợp lệ.');
+        return;
+      }
+      if (!accountName) {
+        showWithdrawAlert('error', 'Vui lòng nhập tên chủ tài khoản.');
+        return;
+      }
+      if (!Number.isFinite(amount) || amount < 50000) {
+        showWithdrawAlert('error', 'Số tiền rút tối thiểu là 50,000.');
+        return;
+      }
+      if (amount > currentBal) {
+        showWithdrawAlert('error', `Số dư hiện tại (${fmtNum(currentBal)}) không đủ để rút ${fmtNum(amount)}.`);
+        return;
+      }
+
+      appState.account.vinTotal = currentBal - amount;
+      syncAllBalanceDisplays(appState.account.vinTotal);
+
+      appState.withdrawals.unshift({
+        bank,
+        accountNo,
+        accountName,
+        amount,
+        status: 'Đang xử lý',
+        time: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
+      });
+      renderWithdrawHistory();
+      document.getElementById('wd-amount').value = '';
+      showWithdrawAlert('success', `Đã tạo lệnh rút ${fmtNum(amount)} về ${bank} (${accountNo}) thành công.`);
     }
 
     function renderStatsView() {
@@ -1235,7 +1547,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
     window.addEventListener('DOMContentLoaded', () => {
       installAntiZoomGuards();
       refreshMd5HashPreview();
+      updateTargetBalancePreview();
       renderStatsView();
+      renderWithdrawHistory();
       openAuthModal(true);
     });
   </script>
