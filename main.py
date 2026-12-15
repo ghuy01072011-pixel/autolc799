@@ -6,6 +6,9 @@ UPDATE:
 - Setup Auto: Chế độ (Tài Xỉu Hũ, Tài Xỉu MD5), Mức cược mỗi phiên,
   Mục tiêu số dư chốt lời (đạt mốc số dư thì tự dừng), bỏ Cắt lỗ tối đa.
 - Bottom Nav: Thêm nút & tab Rút Tiền.
+- Rút Tiền: Tự động lấy danh sách ngân hàng/ví đã liên kết từ
+  https://wlb.tele68.com/v1/lobby/payment-info/list-bank/cashout?cp=R&cl=R&pf=ios&at=<accessToken>
+  với Authorization Bearer JWT tự động, hiển thị đúng JSON trả về.
 Chạy: python main.py  → http://localhost:5000
 Deploy Render: gunicorn main:app --bind 0.0.0.0:$PORT
 """
@@ -13,6 +16,8 @@ import os
 import re
 import time
 import json
+import gzip
+import zlib
 import base64
 import hashlib
 import urllib.request
@@ -156,6 +161,95 @@ def extract_bearer_from_payload(data, raw_text: str, acc: dict):
     return f"Bearer {build_fallback_jwt(acc)}", True
 
 # ============================================================
+# HTTP HELPER (Hỗ trợ gzip / deflate / brotli)
+# ============================================================
+def _decompress_body(raw_bytes: bytes, encoding: str) -> bytes:
+    enc = (encoding or '').lower()
+    if 'br' in enc:
+        try:
+            import brotli  # type: ignore
+            return brotli.decompress(raw_bytes)
+        except Exception:
+            return raw_bytes
+    if 'gzip' in enc:
+        try:
+            return gzip.decompress(raw_bytes)
+        except Exception:
+            return raw_bytes
+    if 'deflate' in enc:
+        try:
+            return zlib.decompress(raw_bytes)
+        except Exception:
+            try:
+                return zlib.decompress(raw_bytes, -zlib.MAX_WBITS)
+            except Exception:
+                return raw_bytes
+    return raw_bytes
+
+def _http_get_with_bearer(url: str, bearer: str) -> dict:
+    headers = {
+        'Accept': '*/*',
+        'Accept-Language': 'vi-VN,vi;q=0.9',
+        'Content-Type': 'application/json',
+        'Connection': 'keep-alive',
+        'Cache-Control': 'no-cache',
+        'User-Agent': 'Brothers/0 CFNetwork/3896.100.1.2.1 Darwin/27.0.0',
+        'Accept-Encoding': 'gzip, deflate',
+    }
+    if bearer:
+        headers['Authorization'] = bearer
+
+    log_info(f"[HTTP-GET] {url} | auth={'yes' if bearer else 'no'}")
+    try:
+        req = urllib.request.Request(url, headers=headers, method='GET')
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw_bytes = resp.read()
+            raw_bytes = _decompress_body(raw_bytes, resp.headers.get('Content-Encoding', ''))
+            raw_text = raw_bytes.decode('utf-8', errors='replace')
+            log_info(f"[HTTP-GET] HTTP {resp.status} | len={len(raw_text)}")
+            log_debug(f"[HTTP-GET] Body: {raw_text[:1500]}")
+            try:
+                parsed = json.loads(raw_text)
+            except Exception:
+                parsed = None
+            return {
+                'ok': True,
+                'status': resp.status,
+                'raw': raw_text,
+                'parsed': parsed,
+                'headers': dict(resp.headers.items()),
+            }
+    except urllib.error.HTTPError as e:
+        raw_text = ''
+        try:
+            raw_bytes = e.read()
+            raw_bytes = _decompress_body(raw_bytes, e.headers.get('Content-Encoding', '') if e.headers else '')
+            raw_text = raw_bytes.decode('utf-8', errors='replace')
+        except Exception:
+            pass
+        log_warn(f"[HTTP-GET] HTTPError {e.code}: {raw_text[:500]}")
+        try:
+            parsed = json.loads(raw_text) if raw_text else None
+        except Exception:
+            parsed = None
+        return {
+            'ok': False,
+            'status': e.code,
+            'raw': raw_text,
+            'parsed': parsed,
+            'error': f'HTTP {e.code}',
+        }
+    except Exception as e:
+        log_error(f"[HTTP-GET] Exception: {e}")
+        return {
+            'ok': False,
+            'status': 0,
+            'raw': '',
+            'parsed': None,
+            'error': str(e),
+        }
+
+# ============================================================
 # API CLIENT
 # ============================================================
 def api_login(username: str, md5_password: str) -> dict:
@@ -208,10 +302,12 @@ def api_fetch_wss_bearer(access_token: str) -> dict:
             'Accept': '*/*',
             'Accept-Language': 'vi-VN,vi;q=0.9',
             'Cache-Control': 'no-cache',
-            'User-Agent': 'Mozilla/5.0 (Tool Lc79 Bet Python)',
+            'User-Agent': 'Brothers/0 CFNetwork/3896.100.1.2.1 Darwin/27.0.0',
         })
         with urllib.request.urlopen(req, timeout=15) as resp:
-            raw = resp.read().decode('utf-8', errors='replace')
+            raw_bytes = resp.read()
+            raw_bytes = _decompress_body(raw_bytes, resp.headers.get('Content-Encoding', ''))
+            raw = raw_bytes.decode('utf-8', errors='replace')
             header_auth = (
                 resp.headers.get('authorization') or
                 resp.headers.get('x-auth-token') or ''
@@ -236,6 +332,133 @@ def api_fetch_wss_bearer(access_token: str) -> dict:
     except Exception as e:
         log_error(f"[API-WSS] Exception: {e}\n{traceback.format_exc()}")
         return {'ok': False, 'error': str(e)}
+
+def _extract_bank_list(parsed):
+    """Trích xuất list ngân hàng từ JSON trả về (list trực tiếp hoặc bọc trong data/...)."""
+    if isinstance(parsed, list):
+        return parsed
+    if isinstance(parsed, dict):
+        for key in ('data', 'banks', 'list', 'items', 'result', 'wallets', 'cashoutBanks'):
+            val = parsed.get(key)
+            if isinstance(val, list):
+                return val
+            if isinstance(val, dict):
+                for subkey in ('list', 'items', 'banks', 'data'):
+                    if isinstance(val.get(subkey), list):
+                        return val[subkey]
+    return []
+
+def api_fetch_linked_banks(access_token: str, acc_stub: dict, bearer_override: str = '') -> dict:
+    """
+    Gọi API lấy danh sách ngân hàng/ví đã liên kết của acc hiện tại.
+    Endpoint chính:
+      https://wlb.tele68.com/v1/lobby/payment-info/list-bank/cashout?cp=R&cl=R&pf=ios&at=<accessToken>
+    Cần Authorization: Bearer <JWT> (nếu thiếu/401 sẽ thử fallback JWT & wss bearer).
+    """
+    primary_url = (
+        f"https://wlb.tele68.com/v1/lobby/payment-info/list-bank/cashout?"
+        f"cp=R&cl=R&pf=ios&at={urllib.parse.quote(access_token)}"
+    )
+    fallback_url = (
+        f"https://gameapi.tele68.com/v1/payment-app/wallet-used?"
+        f"type=bank&cp=R&cl=R&pf=ios&at={urllib.parse.quote(access_token)}"
+    )
+
+    candidate_bearers = []
+    if bearer_override and str(bearer_override).strip():
+        b = str(bearer_override).strip()
+        if not b.lower().startswith('bearer '):
+            b = f"Bearer {b}"
+        candidate_bearers.append(b)
+
+    # Luôn chuẩn bị fallback JWT theo đúng cấu trúc app iOS
+    candidate_bearers.append(f"Bearer {build_fallback_jwt(acc_stub)}")
+
+    last_res = None
+    tried = set()
+
+    def try_urls_with_bearer(url, bearer):
+        bkey = (url, bearer)
+        if bkey in tried:
+            return None
+        tried.add(bkey)
+        res = _http_get_with_bearer(url, bearer)
+        parsed = res.get('parsed')
+        status_code = res.get('status')
+        inner_401 = isinstance(parsed, dict) and str(parsed.get('statusCode', '')) == '401'
+        if res.get('ok') and not inner_401 and status_code == 200:
+            return res
+        return res
+
+    for bearer in candidate_bearers:
+        res = try_urls_with_bearer(primary_url, bearer)
+        if res:
+            last_res = res
+            parsed = res.get('parsed')
+            inner_401 = isinstance(parsed, dict) and str(parsed.get('statusCode', '')) == '401'
+            if res.get('ok') and not inner_401 and res.get('status') == 200:
+                banks = _extract_bank_list(parsed)
+                return {
+                    'ok': True,
+                    'source': 'wlb.tele68.com/v1/lobby/payment-info/list-bank/cashout',
+                    'banks': banks,
+                    'raw': res.get('raw', ''),
+                    'parsed': parsed,
+                    'status': res.get('status', 200),
+                    'bearer_used': bearer[:40] + '...',
+                }
+
+    # Thử lấy bearer thật từ wss/game-config nếu các cách trên thất bại
+    wss_res = api_fetch_wss_bearer(access_token)
+    if wss_res.get('ok'):
+        combined = f"{wss_res.get('header_auth', '')} {wss_res.get('raw', '')}"
+        wss_bearer, _ = extract_bearer_from_payload(wss_res.get('data'), combined, acc_stub)
+        if wss_bearer and wss_bearer not in candidate_bearers:
+            res = try_urls_with_bearer(primary_url, wss_bearer)
+            if res:
+                last_res = res
+                parsed = res.get('parsed')
+                inner_401 = isinstance(parsed, dict) and str(parsed.get('statusCode', '')) == '401'
+                if res.get('ok') and not inner_401 and res.get('status') == 200:
+                    banks = _extract_bank_list(parsed)
+                    return {
+                        'ok': True,
+                        'source': 'wlb.tele68.com/v1/lobby/payment-info/list-bank/cashout (wss-bearer)',
+                        'banks': banks,
+                        'raw': res.get('raw', ''),
+                        'parsed': parsed,
+                        'status': res.get('status', 200),
+                        'bearer_used': wss_bearer[:40] + '...',
+                    }
+
+    # Fallback sang gameapi wallet-used nếu wlb không khả dụng
+    for bearer in candidate_bearers:
+        res = try_urls_with_bearer(fallback_url, bearer)
+        if res:
+            last_res = res
+            parsed = res.get('parsed')
+            if res.get('ok') and isinstance(parsed, (list, dict)) and not (isinstance(parsed, dict) and str(parsed.get('statusCode', '')) == '401'):
+                banks = _extract_bank_list(parsed)
+                return {
+                    'ok': True,
+                    'source': 'gameapi.tele68.com/v1/payment-app/wallet-used (fallback)',
+                    'banks': banks,
+                    'raw': res.get('raw', ''),
+                    'parsed': parsed,
+                    'status': res.get('status', 200),
+                    'bearer_used': bearer[:40] + '...',
+                }
+
+    # Trả về lỗi cuối cùng kèm raw JSON để hiển thị
+    return {
+        'ok': False,
+        'error': (last_res or {}).get('error') or 'Không lấy được danh sách ngân hàng (401/Unauthorized).',
+        'status': (last_res or {}).get('status', 401),
+        'raw': (last_res or {}).get('raw', ''),
+        'parsed': (last_res or {}).get('parsed'),
+        'banks': [],
+        'source': 'wlb.tele68.com/v1/lobby/payment-info/list-bank/cashout',
+    }
 
 # ============================================================
 # DEMO DATA — build sessionKey động với vinTotal: 350000
@@ -355,6 +578,64 @@ def api_wss_bearer_route():
         log_error(f"[/api/wss-bearer] EXCEPTION: {e}\n{traceback.format_exc()}")
         return jsonify({'ok': False, 'error': f'Internal error: {e}'}), 500
 
+@app.route('/api/linked-banks', methods=['POST', 'GET'])
+def api_linked_banks_route():
+    """
+    Lấy danh sách ngân hàng / ví đã liên kết của acc hiện tại.
+    Body (POST JSON):
+      {
+        "accessToken": "...",
+        "username": "...",
+        "nickname": "...",
+        "vinTotal": 0,
+        "bearer": "Bearer ..." (optional)
+      }
+    Hoặc GET query: ?accessToken=...&username=...&nickname=...&bearer=...
+    """
+    try:
+        if request.method == 'GET':
+            access_token = str(request.args.get('accessToken', '')).strip()
+            username = str(request.args.get('username', '')).strip()
+            nickname = str(request.args.get('nickname', '')).strip()
+            vin_total = request.args.get('vinTotal', 0)
+            bearer_override = str(request.args.get('bearer', '')).strip()
+        else:
+            body = request.get_json(silent=True) or {}
+            access_token = str(body.get('accessToken', '')).strip()
+            username = str(body.get('username', '')).strip()
+            nickname = str(body.get('nickname', '')).strip()
+            vin_total = body.get('vinTotal', 0)
+            bearer_override = str(body.get('bearer', '')).strip()
+
+        log_info(f"[/api/linked-banks] username='{username}' | token_len={len(access_token)}")
+
+        if not access_token or access_token == '—':
+            return jsonify({'ok': False, 'error': 'Thiếu accessToken để lấy danh sách ngân hàng.'}), 400
+
+        acc_stub = {
+            'username': username,
+            'nickname': nickname or username,
+            'vinTotal': vin_total,
+            'accessToken': access_token,
+        }
+
+        result = api_fetch_linked_banks(access_token, acc_stub, bearer_override=bearer_override)
+        if result.get('ok'):
+            log_success(
+                f"[/api/linked-banks] SUCCESS | count={len(result.get('banks', []))} | "
+                f"source={result.get('source')}"
+            )
+            return jsonify(result)
+        else:
+            log_warn(
+                f"[/api/linked-banks] FAILED | status={result.get('status')} | "
+                f"raw={(result.get('raw') or '')[:300]}"
+            )
+            return jsonify(result), 200  # Trả 200 để frontend hiển thị raw JSON lỗi 401 rõ ràng
+    except Exception as e:
+        log_error(f"[/api/linked-banks] EXCEPTION: {e}\n{traceback.format_exc()}")
+        return jsonify({'ok': False, 'error': f'Internal error: {e}'}), 500
+
 @app.route('/api/demo', methods=['GET'])
 def api_demo_route():
     try:
@@ -413,7 +694,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       -webkit-user-select: none;
       -webkit-touch-callout: none;
     }
-    input, textarea, select, [data-allow-select="true"] {
+    input, textarea, select, [data-allow-select="true"], pre, code {
       user-select: text;
       -webkit-user-select: text;
       -webkit-touch-callout: default;
@@ -636,6 +917,48 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
     <!-- TAB 3: RÚT TIỀN -->
     <section id="tab-rut-tien" class="tab-view hidden space-y-4">
+      <!-- DANH SÁCH NGÂN HÀNG / VÍ ĐÃ LIÊN KẾT (LẤY TỪ API) -->
+      <div class="bg-white rounded-3xl border border-slate-200/80 p-5 sm:p-6 shadow-card space-y-4">
+        <div class="flex items-center justify-between gap-3 flex-wrap">
+          <div>
+            <h2 class="text-base sm:text-lg font-extrabold text-slate-900 tracking-tight flex items-center gap-2">
+              <span>Ngân hàng / Ví đã liên kết</span>
+              <span id="linked-banks-count-badge" class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-600 border border-indigo-200/80">0</span>
+            </h2>
+            <p class="text-[11px] text-slate-500 mt-0.5">
+              Nguồn: <span class="font-mono text-slate-600">wlb.tele68.com/v1/lobby/payment-info/list-bank/cashout</span>
+            </p>
+          </div>
+          <button id="btn-refresh-linked-banks" type="button" onclick="fetchLinkedBanks(true)" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 active:scale-[0.97] text-white transition cursor-pointer shrink-0">
+            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+            </svg>
+            <span id="btn-refresh-linked-banks-label">Tải danh sách</span>
+          </button>
+        </div>
+
+        <div id="linked-banks-alert" class="hidden rounded-2xl px-3.5 py-2.5 text-xs font-semibold border"></div>
+
+        <!-- Danh sách thẻ ngân hàng -->
+        <div id="linked-banks-list" class="grid grid-cols-1 gap-2.5">
+          <div class="rounded-2xl border border-dashed border-slate-200 bg-slate-50/60 px-4 py-5 text-center text-xs text-slate-400">
+            Chưa tải danh sách ngân hàng liên kết. Bấm "Tải danh sách" hoặc đăng nhập để tự động lấy.
+          </div>
+        </div>
+
+        <!-- Raw JSON trả về nguyên bản -->
+        <div class="rounded-2xl bg-slate-900 text-slate-100 p-3.5 space-y-1.5">
+          <div class="flex items-center justify-between">
+            <span class="text-[11px] font-bold uppercase tracking-wider text-slate-400">Raw JSON từ API</span>
+            <button type="button" onclick="copyRawBankJson()" class="text-[11px] font-semibold text-indigo-300 hover:text-indigo-200 cursor-pointer">
+              <span id="copy-raw-bank-label">Copy JSON</span>
+            </button>
+          </div>
+          <pre id="linked-banks-raw-json" data-allow-select="true" class="font-mono text-[11px] leading-relaxed overflow-x-auto whitespace-pre-wrap break-all text-emerald-300 max-h-56">[]</pre>
+        </div>
+      </div>
+
+      <!-- FORM TẠO LỆNH RÚT TIỀN -->
       <div class="bg-white rounded-3xl border border-slate-200/80 p-5 sm:p-6 shadow-card space-y-5">
         <div class="flex items-center justify-between gap-3">
           <div>
@@ -784,7 +1107,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- BOTTOM NAVIGATION (4 BUTTONS: Account Game, Setup Auto, Rút Tiền, Lịch Sử Thống Kê) -->
+  <!-- BOTTOM NAVIGATION -->
   <nav aria-label="Điều hướng chính" class="fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200/80 shadow-dock">
     <div class="max-w-2xl mx-auto px-2 sm:px-4 h-16 grid grid-cols-4 gap-1 sm:gap-1.5 items-center">
       <button id="dock-account-game" type="button" onclick="activateTab('account-game')" aria-current="page" class="dock-btn h-12 rounded-2xl flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 px-1.5 bg-indigo-50/90 text-indigo-600 font-bold transition cursor-pointer">
@@ -940,6 +1263,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
       autoTimer: null,
       account: null,
       wssBearer: '',
+      linkedBanks: [],
+      linkedBanksRaw: '[]',
+      linkedBanksLoadedForToken: '',
       withdrawals: [],
       logs: [
         { label: 'Tài Xỉu Hũ • Cược 10,000', time: 'Hôm nay', delta: 9800 },
@@ -982,6 +1308,12 @@ INDEX_HTML = r"""<!DOCTYPE html>
         activeDock.classList.remove('text-slate-500', 'hover:text-slate-800', 'hover:bg-slate-100/70', 'font-semibold');
         activeDock.classList.add('bg-indigo-50/90', 'text-indigo-600', 'font-bold');
         activeDock.setAttribute('aria-current', 'page');
+      }
+      if (tabName === 'rut-tien' && appState.authenticated && appState.account) {
+        const tok = String(appState.account.accessToken || '');
+        if (appState.linkedBanksLoadedForToken !== tok) {
+          fetchLinkedBanks(false);
+        }
       }
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
@@ -1092,7 +1424,6 @@ INDEX_HTML = r"""<!DOCTYPE html>
       setTxt('hero-nickname', acc.nickname);
       setTxt('hero-username-line', `Tài khoản: ${acc.username}`);
 
-      // Đồng bộ vinTotal across all tabs
       syncAllBalanceDisplays(acc.vinTotal);
 
       setTxt('meta-ip-address', acc.ipAddress);
@@ -1117,11 +1448,16 @@ INDEX_HTML = r"""<!DOCTYPE html>
     function completeSession(acc, message) {
       appState.authenticated = true;
       appState.account = acc;
+      appState.linkedBanksLoadedForToken = '';
       renderAccountMetrics(acc);
       showAuthAlert('success', message);
       setTimeout(() => {
         closeAuthModal();
-        if (acc.accessToken && acc.accessToken !== '—') fetchWssBearerToken();
+        if (acc.accessToken && acc.accessToken !== '—') {
+          fetchWssBearerToken().then(() => {
+            fetchLinkedBanks(true);
+          });
+        }
       }, 550);
     }
 
@@ -1179,6 +1515,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
             result.isFallback ? 'Bearer (Fallback)' : 'Bearer Ready',
             !!result.isFallback
           );
+          return result.bearer;
         } else {
           setWssBearerDisplay('Bearer —', 'Lỗi lấy Bearer', true);
         }
@@ -1188,6 +1525,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         if (btn) btn.disabled = false;
         if (label) label.textContent = 'Lấy Bearer';
       }
+      return '';
     }
 
     function copyWssBearerToken() {
@@ -1258,6 +1596,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
     function requestReloginModal() {
       stopAutoSession(false);
       appState.authenticated = false;
+      appState.linkedBanks = [];
+      appState.linkedBanksRaw = '[]';
+      appState.linkedBanksLoadedForToken = '';
       const userPill = document.getElementById('header-user-pill');
       const statusPill = document.getElementById('header-status-pill');
       const statusDot = document.getElementById('header-status-dot');
@@ -1272,8 +1613,12 @@ INDEX_HTML = r"""<!DOCTYPE html>
     }
 
     function refreshAccountData() {
-      if (appState.account) { renderAccountMetrics(appState.account); }
-      else { openAuthModal(false); }
+      if (appState.account) {
+        renderAccountMetrics(appState.account);
+        fetchLinkedBanks(true);
+      } else {
+        openAuthModal(false);
+      }
     }
 
     function copyTokenValue() {
@@ -1288,6 +1633,182 @@ INDEX_HTML = r"""<!DOCTYPE html>
         document.execCommand('copy');
         if (label) { label.textContent = 'Đã copy'; setTimeout(() => { label.textContent = 'Copy'; }, 1400); }
       } finally { document.body.removeChild(helper); }
+    }
+
+    // ============================================================
+    // DANH SÁCH NGÂN HÀNG / VÍ ĐÃ LIÊN KẾT (RÚT TIỀN)
+    // ============================================================
+    const BANK_CODE_MAP = {
+      mbb: 'MBBank', mb: 'MBBank', mbbank: 'MBBank',
+      tcb: 'Techcombank', techcombank: 'Techcombank',
+      vcb: 'Vietcombank', vietcombank: 'Vietcombank',
+      acb: 'ACB',
+      bidv: 'BIDV',
+      vtb: 'VietinBank', icb: 'VietinBank', vietinbank: 'VietinBank',
+      tpb: 'TPBank', tpbank: 'TPBank',
+      vpb: 'VPBank', vpbank: 'VPBank',
+    };
+
+    function showLinkedBanksAlert(kind, msg) {
+      const box = document.getElementById('linked-banks-alert');
+      if (!box) return;
+      box.classList.remove('hidden');
+      box.textContent = msg;
+      box.className = kind === 'error'
+        ? 'rounded-2xl px-3.5 py-2.5 text-xs font-semibold border bg-rose-50 text-rose-700 border-rose-200'
+        : 'rounded-2xl px-3.5 py-2.5 text-xs font-semibold border bg-emerald-50 text-emerald-700 border-emerald-200';
+    }
+
+    function hideLinkedBanksAlert() {
+      const box = document.getElementById('linked-banks-alert');
+      if (box) box.classList.add('hidden');
+    }
+
+    function selectLinkedBank(index) {
+      const item = appState.linkedBanks[index];
+      if (!item || typeof item !== 'object') return;
+      const rawType = String(item.type || item.bankCode || item.bank_code || item.bank || '').toLowerCase();
+      const bankLabel = BANK_CODE_MAP[rawType] || String(item.type || item.bankCode || item.bank || 'MBBank');
+      const accNo = String(item.wallet_number || item.accountNo || item.account_no || item.bankNumber || item.number || '');
+      const accName = String(item.wallet_name || item.accountName || item.account_name || item.name || '').toUpperCase();
+
+      const bankSelect = document.getElementById('wd-bank');
+      if (bankSelect) {
+        let matched = false;
+        for (let i = 0; i < bankSelect.options.length; i++) {
+          if (bankSelect.options[i].value.toLowerCase() === bankLabel.toLowerCase()) {
+            bankSelect.selectedIndex = i;
+            matched = true;
+            break;
+          }
+        }
+        if (!matched && bankLabel) {
+          const opt = document.createElement('option');
+          opt.value = bankLabel;
+          opt.textContent = `${bankLabel} (${rawType || 'bank'})`;
+          bankSelect.appendChild(opt);
+          bankSelect.value = bankLabel;
+        }
+      }
+      const accNoEl = document.getElementById('wd-account-no');
+      const accNameEl = document.getElementById('wd-account-name');
+      if (accNoEl && accNo) accNoEl.value = accNo;
+      if (accNameEl && accName) accNameEl.value = accName;
+
+      document.querySelectorAll('.linked-bank-card').forEach((card, idx) => {
+        if (idx === index) {
+          card.classList.add('ring-2', 'ring-indigo-500', 'bg-indigo-50/40');
+        } else {
+          card.classList.remove('ring-2', 'ring-indigo-500', 'bg-indigo-50/40');
+        }
+      });
+      showLinkedBanksAlert('success', `Đã chọn ${bankLabel} • ${accNo} (${accName})`);
+    }
+
+    function renderLinkedBanks() {
+      const listEl = document.getElementById('linked-banks-list');
+      const rawEl = document.getElementById('linked-banks-raw-json');
+      const countBadge = document.getElementById('linked-banks-count-badge');
+      if (rawEl) rawEl.textContent = appState.linkedBanksRaw || '[]';
+      const banks = Array.isArray(appState.linkedBanks) ? appState.linkedBanks : [];
+      if (countBadge) countBadge.textContent = String(banks.length);
+
+      if (!listEl) return;
+      if (!banks.length) {
+        listEl.innerHTML = `
+          <div class="rounded-2xl border border-dashed border-slate-200 bg-slate-50/60 px-4 py-5 text-center text-xs text-slate-400">
+            Không có ngân hàng / ví nào trong dữ liệu trả về.
+          </div>`;
+        return;
+      }
+
+      listEl.innerHTML = banks.map((item, idx) => {
+        const rawType = String(item.type || item.bankCode || item.bank_code || item.bank || '—');
+        const bankLabel = BANK_CODE_MAP[rawType.toLowerCase()] || rawType;
+        const walletNo = String(item.wallet_number || item.accountNo || item.account_no || item.bankNumber || item.number || '—');
+        const walletName = String(item.wallet_name || item.accountName || item.account_name || item.name || '—');
+        const extraEntries = Object.entries(item).filter(([k]) =>
+          !['type', 'wallet_number', 'wallet_name', 'bankCode', 'accountNo', 'accountName'].includes(k)
+        );
+        return `
+          <button type="button" onclick="selectLinkedBank(${idx})"
+            class="linked-bank-card w-full text-left rounded-2xl border border-slate-200/90 bg-white hover:border-indigo-300 hover:bg-indigo-50/30 p-3.5 transition cursor-pointer">
+            <div class="flex items-start justify-between gap-3">
+              <div class="min-w-0">
+                <div class="flex items-center gap-2 flex-wrap">
+                  <span class="px-2 py-0.5 rounded-lg text-[11px] font-extrabold uppercase bg-indigo-100 text-indigo-700">${bankLabel}</span>
+                  <span class="text-[11px] font-mono text-slate-400">type: ${rawType}</span>
+                </div>
+                <p class="font-mono text-sm sm:text-base font-extrabold text-slate-900 mt-1.5 truncate">${walletNo}</p>
+                <p class="text-xs font-semibold text-slate-600 mt-0.5 truncate uppercase">${walletName}</p>
+                ${extraEntries.length ? `
+                  <div class="mt-1.5 flex flex-wrap gap-1.5">
+                    ${extraEntries.map(([k, v]) => `<span class="px-1.5 py-0.5 rounded bg-slate-100 text-[10px] font-mono text-slate-500">${k}: ${v === null ? 'null' : String(v)}</span>`).join('')}
+                  </div>` : ''}
+              </div>
+              <span class="text-[11px] font-bold text-indigo-600 shrink-0 mt-1">Chọn →</span>
+            </div>
+          </button>`;
+      }).join('');
+    }
+
+    function copyRawBankJson() {
+      const label = document.getElementById('copy-raw-bank-label');
+      const text = appState.linkedBanksRaw || '[]';
+      const helper = document.createElement('textarea');
+      helper.value = text;
+      document.body.appendChild(helper);
+      helper.select();
+      try {
+        document.execCommand('copy');
+        if (label) { label.textContent = 'Đã copy'; setTimeout(() => { label.textContent = 'Copy JSON'; }, 1400); }
+      } finally { document.body.removeChild(helper); }
+    }
+
+    async function fetchLinkedBanks(showAlerts = true) {
+      if (!appState.account || !appState.account.accessToken || appState.account.accessToken === '—') {
+        if (showAlerts) showLinkedBanksAlert('error', 'Chưa đăng nhập hoặc thiếu accessToken.');
+        return;
+      }
+      const acc = appState.account;
+      const btn = document.getElementById('btn-refresh-linked-banks');
+      const btnLabel = document.getElementById('btn-refresh-linked-banks-label');
+      if (btn) btn.disabled = true;
+      if (btnLabel) btnLabel.textContent = 'Đang tải...';
+      hideLinkedBanksAlert();
+
+      try {
+        const res = await fetch('/api/linked-banks', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            accessToken: acc.accessToken,
+            username: acc.username,
+            nickname: acc.nickname,
+            vinTotal: acc.vinTotal,
+            bearer: appState.wssBearer || '',
+          }),
+        });
+        const result = await res.json();
+        appState.linkedBanksLoadedForToken = String(acc.accessToken || '');
+        appState.linkedBanks = Array.isArray(result?.banks) ? result.banks : [];
+        appState.linkedBanksRaw = result?.raw || JSON.stringify(result?.parsed ?? result?.banks ?? [], null, 2);
+        renderLinkedBanks();
+
+        if (result && result.ok) {
+          showLinkedBanksAlert('success', `Đã tải ${appState.linkedBanks.length} ngân hàng/ví đã liên kết.`);
+        } else {
+          const errMsg = result?.error || 'Không lấy được danh sách ngân hàng (401 Unauthorized).';
+          showLinkedBanksAlert('error', `${errMsg} — Xem Raw JSON bên dưới.`);
+        }
+      } catch (err) {
+        appState.linkedBanksRaw = JSON.stringify({ error: String(err) }, null, 2);
+        renderLinkedBanks();
+        showLinkedBanksAlert('error', 'Lỗi kết nối khi tải danh sách ngân hàng.');
+      } finally {
+        if (btn) btn.disabled = false;
+        if (btnLabel) btnLabel.textContent = 'Tải danh sách';
+      }
     }
 
     // ============================================================
@@ -1550,6 +2071,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       updateTargetBalancePreview();
       renderStatsView();
       renderWithdrawHistory();
+      renderLinkedBanks();
       openAuthModal(true);
     });
   </script>
