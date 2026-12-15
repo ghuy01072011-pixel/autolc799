@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 Tool Lc79 Bet — Flask Backend + Frontend (ALL-IN-ONE)
-Đã bỏ VIP section — chỉ hiển thị xuTotal + winTotal.
+FIX: Số dư dùng vinTotal (không phải xuTotal), bỏ hoàn toàn winTotal.
 Chạy: python main.py  → http://localhost:5000
 Deploy Render: gunicorn main:app --bind 0.0.0.0:$PORT
 """
@@ -78,7 +78,7 @@ def build_fallback_jwt(acc: dict) -> str:
         "nickName": acc.get('nickname', ''),
         "accessToken": acc.get('accessToken', ''),
         "isLogin": True,
-        "money": acc.get('xuTotal', 0),
+        "money": acc.get('vinTotal', 0),  # ← dùng vinTotal cho balance
         "username": acc.get('username', ''),
         "iat": now_sec,
         "exp": now_sec + 28800,
@@ -91,7 +91,7 @@ def build_fallback_jwt(acc: dict) -> str:
     return f"{header}.{payload}.{sig}"
 
 def build_account_summary(username: str, payload: dict) -> dict:
-    """Trả về đầy đủ field (VIP vẫn có trong response, chỉ không hiển thị trên UI)."""
+    """Parse sessionKey và trả về dict chuẩn. vinTotal = số dư thật."""
     decoded = parse_session_key(payload.get('sessionKey', ''))
     ratios_raw = payload.get('levelRatio') or [0, 10, 50, 100, 500, 1000, 5000, 15000, 50000]
     ratios = [float(v) if v else 0.0 for v in ratios_raw]
@@ -102,11 +102,17 @@ def build_account_summary(username: str, payload: dict) -> dict:
     cur_level = max(0, min(cur_level, len(ratios) - 1))
     next_threshold = ratios[cur_level + 1] if cur_level < len(ratios) - 1 else ratios[-1]
 
+    # Log raw decoded để debug
+    log_debug(f"sessionKey decoded: {json.dumps(decoded, ensure_ascii=False)[:800]}")
+
     return {
         'username': username,
         'nickname': decoded.get('nickname') or username,
         'curLevel': cur_level,
         'nextLevelThreshold': next_threshold,
+        # === SỐ DƯ THẬT ===
+        'vinTotal': float(decoded.get('vinTotal', 0) or 0),
+        # === Các field khác giữ nguyên cho tương thích ===
         'xuTotal': float(decoded.get('xuTotal', 0) or 0),
         'winTotal': float(decoded.get('winTotal', 0) or 0),
         'vippoint': float(decoded.get('vippoint', 0) or 0),
@@ -231,18 +237,27 @@ def api_fetch_wss_bearer(access_token: str) -> dict:
         return {'ok': False, 'error': str(e)}
 
 # ============================================================
-# DEMO DATA
+# DEMO DATA — build sessionKey động với vinTotal: 500000
 # ============================================================
+def _build_demo_session_key() -> str:
+    data = {
+        "nickname": "LC79_Member",
+        "avatar": "0",
+        "vinTotal": 500000,     # ← Số dư demo hiển thị đẹp
+        "xuTotal": 125000,
+        "vippoint": 2450,
+        "vippointSave": 2450,
+        "createTime": "24-06-2026",
+        "ipAddress": "116.99.249.107",
+        "phoneNo": None,
+    }
+    return base64.b64encode(json.dumps(data, separators=(',', ':')).encode('utf-8')).decode('ascii')
+
 DEMO_LC79_PAYLOAD = {
     "success": True,
     "errorCode": "0",
     "timer": 0,
-    "sessionKey": (
-        "eyJuaWNrbmFtZSI6IkxDNzlfTWVtYmVyIiwiYXZhdGFyIjoiMCIsInZpblRvdGFsIjow"
-        "LCJ4dVRvdGFsIjoxMjUwMDAsIndpblRvdGFsIjozODQwMCwidmlwcG9pbnQiOjI0NTAs"
-        "InZpcHBvaW50U2F2ZSI6MjQ1MCwiY3JlYXRlVGltZSI6IjI0LTA2LTIwMjYiLCJpcEFk"
-        "ZHJlc3MiOiIxMTYuOTkuMjQ5LjEwNyIsInBob25lTm8iOm51bGx9"
-    ),
+    "sessionKey": _build_demo_session_key(),
     "accessToken": "629f7b625650d7c0472be50a1c0260fa",
     "curLevel": 5,
     "levelRatio": [0, 10, 50, 100, 500, 1000, 5000, 15000, 50000],
@@ -292,7 +307,7 @@ def api_login_route():
         acc = build_account_summary(username, data)
         log_success(
             f"[/api/login] LOGIN SUCCESS | nickname={acc['nickname']} | "
-            f"xuTotal={acc['xuTotal']} | winTotal={acc['winTotal']}"
+            f"vinTotal={acc['vinTotal']} | xuTotal={acc['xuTotal']}"
         )
         return jsonify({'ok': True, 'account': acc})
     except Exception as e:
@@ -306,7 +321,7 @@ def api_wss_bearer_route():
         access_token = str(body.get('accessToken', '')).strip()
         username = str(body.get('username', '')).strip()
         nickname = str(body.get('nickname', '')).strip()
-        xu_total = body.get('xuTotal', 0)
+        vin_total = body.get('vinTotal', 0)
 
         log_info(f"[/api/wss-bearer] username='{username}' | token_len={len(access_token)}")
 
@@ -316,7 +331,7 @@ def api_wss_bearer_route():
         acc_stub = {
             'username': username,
             'nickname': nickname or username,
-            'xuTotal': xu_total,
+            'vinTotal': vin_total,
             'accessToken': access_token,
         }
 
@@ -344,7 +359,8 @@ def api_demo_route():
     try:
         username = request.args.get('username', 'LC79_Demo').strip() or 'LC79_Demo'
         acc = build_account_summary(username, DEMO_LC79_PAYLOAD)
-        log_info(f"[/api/demo] username='{username}' | nickname={acc['nickname']}")
+        log_info(f"[/api/demo] username='{username}' | nickname={acc['nickname']} | "
+                 f"vinTotal={acc['vinTotal']}")
         return jsonify({'ok': True, 'account': acc})
     except Exception as e:
         log_error(f"[/api/demo] EXCEPTION: {e}\n{traceback.format_exc()}")
@@ -352,7 +368,7 @@ def api_demo_route():
 
 
 # ============================================================
-# INDEX_HTML — Giao diện (đã bỏ toàn bộ VIP)
+# INDEX_HTML — Giao diện (chỉ 1 thẻ Số dư dùng vinTotal)
 # ============================================================
 INDEX_HTML = r"""<!DOCTYPE html>
 <html lang="vi">
@@ -489,15 +505,19 @@ INDEX_HTML = r"""<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- 2 METRIC CARDS: xuTotal + winTotal -->
-      <div class="grid grid-cols-2 gap-3 sm:gap-4">
-        <div class="bg-white rounded-2xl border border-slate-200/80 p-4 shadow-card">
-          <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Số dư (xuTotal)</p>
-          <p id="metric-xu-total" class="font-mono text-xl sm:text-2xl font-bold text-slate-900 mt-1.5">0</p>
-        </div>
-        <div class="bg-white rounded-2xl border border-slate-200/80 p-4 shadow-card">
-          <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Tổng thắng (winTotal)</p>
-          <p id="metric-win-total" class="font-mono text-xl sm:text-2xl font-bold text-emerald-600 mt-1.5">0</p>
+      <!-- SỐ DƯ THẬT (vinTotal) — 1 thẻ duy nhất nổi bật -->
+      <div class="bg-gradient-to-br from-emerald-50 via-white to-white rounded-2xl border border-emerald-200/70 p-5 sm:p-6 shadow-card">
+        <div class="flex items-center justify-between gap-3">
+          <div class="min-w-0">
+            <p class="text-[11px] font-bold uppercase tracking-wider text-emerald-600">Số dư hiện tại</p>
+            <p id="metric-vin-total" class="font-mono text-3xl sm:text-4xl font-extrabold text-emerald-700 mt-2 truncate">0</p>
+            <p class="text-[10px] text-slate-500 mt-1.5">Nguồn: <span class="font-mono">vinTotal</span></p>
+          </div>
+          <div class="w-14 h-14 rounded-2xl bg-emerald-100 flex items-center justify-center shrink-0">
+            <svg class="w-7 h-7 text-emerald-600" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+            </svg>
+          </div>
         </div>
       </div>
 
@@ -959,8 +979,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
       setTxt('hero-avatar-letter', initial);
       setTxt('hero-nickname', acc.nickname);
       setTxt('hero-username-line', `Tài khoản: ${acc.username}`);
-      setTxt('metric-xu-total', fmtNum(acc.xuTotal));
-      setTxt('metric-win-total', fmtNum(acc.winTotal));
+      // === SỐ DƯ THẬT — dùng vinTotal ===
+      setTxt('metric-vin-total', fmtNum(acc.vinTotal));
       setTxt('meta-ip-address', acc.ipAddress);
       setTxt('meta-create-time', acc.createTime);
       setTxt('meta-phone-status', acc.phoneNo);
@@ -1035,7 +1055,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
             accessToken: acc.accessToken,
             username: acc.username,
             nickname: acc.nickname,
-            xuTotal: acc.xuTotal,
+            vinTotal: acc.vinTotal,
           }),
         });
         const result = await response.json();
@@ -1238,7 +1258,7 @@ def index():
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
     log_info("=" * 60)
-    log_info("  Tool Lc79 Bet — Flask ALL-IN-ONE (No VIP)")
+    log_info("  Tool Lc79 Bet — Flask ALL-IN-ONE (Balance = vinTotal)")
     log_info(f"  Listening on http://0.0.0.0:{port}")
     log_info(f"  HTML size: {len(INDEX_HTML)} bytes")
     log_info("=" * 60)
